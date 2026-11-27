@@ -33,6 +33,21 @@ subprojects {
         }
     }
 
+    // Loom 1.15 pins the whole org.lwjgl group to Maven Central for Minecraft 26.2,
+    // but that build pins lwjgl-freetype to a Mojang-specific artifact that only
+    // exists at libraries.minecraft.net, so resolution of the 26.2 client compile
+    // classpath fails. LWJGL is compileOnly and never bundled, so substituting the
+    // upstream artifact keeps the classpath resolvable without changing output.
+    configurations.configureEach {
+        resolutionStrategy.eachDependency { details ->
+            if (details.requested.group == 'org.lwjgl'
+                    && details.requested.name == 'lwjgl-freetype'
+                    && details.requested.version.endsWith('-mojang-2.15.0.3')) {
+                details.useVersion('3.4.1')
+            }
+        }
+    }
+
     plugins.withId('java-library') {
         apply plugin: 'maven-publish'
 
