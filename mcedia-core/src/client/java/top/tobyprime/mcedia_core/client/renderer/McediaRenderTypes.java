@@ -7,7 +7,9 @@ import net.minecraft.util.Util;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.resources.Identifier;
+import top.tobyprime.mcedia_core.client.compat.IrisCompat;
 
 /**
  * Custom RenderType instances that bypass angle-dependent entity lighting
@@ -19,6 +21,13 @@ import net.minecraft.resources.Identifier;
  * away from the sky, even with maximum lightmap coordinates. The variants here
  * use {@code NO_CARDINAL_LIGHTING} so that only the lightmap (controlled via
  * {@code lightCoords}) determines brightness.
+ *
+ * <p><b>Shader pack fallback.</b> The custom pipeline is only registered by the
+ * vanilla pipeline system; Iris/Oculus patch shader programs for vanilla
+ * pipelines only, so a custom pipeline renders incorrectly (black, invisible or
+ * mis-lit) while a shader pack is active. When {@link IrisCompat#isShaderPackInUse()}
+ * reports an active pack, the accessors below transparently return the vanilla
+ * {@code entityTranslucent} RenderType instead.
  */
 public final class McediaRenderTypes {
 
@@ -59,8 +68,14 @@ public final class McediaRenderTypes {
      * Translucent entity-style RenderType that does <b>not</b> modulate
      * brightness based on the face normal's angle to the sky. Only the
      * lightmap ({@code lightCoords}) controls brightness.
+     *
+     * <p>While a shader pack is active this returns vanilla {@code entityTranslucent}
+     * instead, because shader packs cannot patch a custom pipeline.
      */
     public static RenderType entityTranslucentUnlit(Identifier textureId) {
+        if (IrisCompat.isShaderPackInUse()) {
+            return RenderTypes.entityTranslucent(textureId);
+        }
         return ENTITY_TRANSLUCENT_UNLIT.apply(textureId);
     }
 }

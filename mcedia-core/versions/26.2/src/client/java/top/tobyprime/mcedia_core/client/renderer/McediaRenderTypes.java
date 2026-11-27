@@ -8,14 +8,19 @@ import net.minecraft.client.renderer.BindGroupLayouts;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.resources.Identifier;
+import top.tobyprime.mcedia_core.client.compat.IrisCompat;
 
 /**
- * 26.1 version of McediaRenderTypes.
+ * 26.2 version of McediaRenderTypes.
  *
- * <p>API difference from 1.21.11: {@code RenderPipeline.Builder.withColorTargetState}
- * replaces {@code withBlend}, and {@code ColorTargetState} is a dedicated class
- * rather than a direct {@code BlendFunction} parameter.
+ * <p>API difference from 26.1: sampler binding uses
+ * {@code withBindGroupLayout(BindGroupLayouts.SAMPLER1)} instead of
+ * {@code withSampler}. Colour target still uses {@code withColorTargetState}.
+ *
+ * <p>Iris/Oculus only patch vanilla pipelines' shader programs, so while a
+ * shader pack is active this falls back to vanilla {@code RenderTypes.entityTranslucent}.
  */
 public final class McediaRenderTypes {
 
@@ -52,7 +57,14 @@ public final class McediaRenderTypes {
         );
     }
 
+    /**
+     * Falls back to vanilla {@code RenderTypes.entityTranslucent} while a shader
+     * pack is active, because shader packs cannot patch a custom pipeline.
+     */
     public static RenderType entityTranslucentUnlit(Identifier textureId) {
+        if (IrisCompat.isShaderPackInUse()) {
+            return RenderTypes.entityTranslucent(textureId);
+        }
         return ENTITY_TRANSLUCENT_UNLIT.apply(textureId);
     }
 }

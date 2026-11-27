@@ -8,6 +8,7 @@ import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.RenderStateShard;
 import net.minecraft.resources.ResourceLocation;
+import top.tobyprime.mcedia_core.client.compat.IrisCompat;
 
 /**
  * 1.21.8 version of McediaRenderTypes.
@@ -15,6 +16,9 @@ import net.minecraft.resources.ResourceLocation;
  * <p>Same pipeline with {@code NO_CARDINAL_LIGHTING} to bypass angle-dependent
  * entity lighting, but uses the older {@code RenderType.CompositeState} API
  * instead of {@code RenderSetup}.
+ *
+ * <p>Iris/Oculus only patch vanilla pipelines' shader programs, so while a
+ * shader pack is active this falls back to vanilla {@code RenderType.entityTranslucent}.
  */
 public final class McediaRenderTypes {
 
@@ -49,7 +53,14 @@ public final class McediaRenderTypes {
         );
     }
 
+    /**
+     * Falls back to vanilla {@code RenderType.entityTranslucent} while a shader
+     * pack is active, because shader packs cannot patch a custom pipeline.
+     */
     public static RenderType entityTranslucentUnlit(ResourceLocation textureId) {
+        if (IrisCompat.isShaderPackInUse()) {
+            return RenderType.entityTranslucent(textureId);
+        }
         return ENTITY_TRANSLUCENT_UNLIT.apply(textureId);
     }
 }
