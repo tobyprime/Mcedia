@@ -420,8 +420,8 @@ public final class NativeRuntime {
         // JavaCPP resolve every library and its preloads from the extracted directory.
         Properties properties = Loader.loadProperties();
         synchronized (properties) {
-            appendPath(properties, "platform.linkpath", searchPath);
-            appendPath(properties, "platform.preloadpath", searchPath);
+            prependPath(properties, "platform.linkpath", searchPath);
+            prependPath(properties, "platform.preloadpath", searchPath);
         }
         for (Class<?> library : List.of(avutil.class, swresample.class, swscale.class, avcodec.class,
                 avformat.class, avfilter.class, avdevice.class)) {
@@ -434,10 +434,10 @@ public final class NativeRuntime {
         }
     }
 
-    private static void appendPath(Properties properties, String key, String paths) {
+    private static void prependPath(Properties properties, String key, String paths) {
         String existing = properties.getProperty(key, "");
         List<String> merged = new ArrayList<>();
-        for (String path : (existing + File.pathSeparator + paths).split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+        for (String path : (paths + File.pathSeparator + existing).split(java.util.regex.Pattern.quote(File.pathSeparator))) {
             if (!path.isEmpty() && !merged.contains(path)) merged.add(path);
         }
         properties.setProperty(key, String.join(File.pathSeparator, merged));
