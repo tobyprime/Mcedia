@@ -1,5 +1,6 @@
 package top.tobyprime.mcedia_platforms.media;
 
+import top.tobyprime.mcedia_platforms.http.PlatformHttp;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -13,7 +14,6 @@ import top.tobyprime.mcedia_platforms.auth.BilibiliCookie;
 import top.tobyprime.mcedia_platforms.auth.BilibiliWbiSign;
 
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.ArrayList;
@@ -40,7 +40,6 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
     private static final int MAX_FAVORITES_ITEMS = 100;
     private static final int MAX_VIDEO_ITEMS = 200;
 
-    private final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.ALWAYS).build();
 
     @Override
     public Optional<MediaCollection> tryResolveCollection(String target) {
@@ -86,7 +85,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
     /** 通过 season_id 或 ep_id 查询番剧，返回整季专辑。ep 链接用 ep_id 反查同样返回完整季度。 */
     private MediaCollection resolveBangumi(String idKey, String idValue) throws Exception {
         var api = "https://api.bilibili.com/pgc/view/web/season?" + idKey + "=" + idValue;
-        var requestBuilder = HttpRequest.newBuilder()
+        var requestBuilder = PlatformHttp.request()
                 .uri(URI.create(api))
                 .header("User-Agent", UA)
                 .header("Referer", "https://www.bilibili.com/");
@@ -94,7 +93,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
         if (!combinedCookie.isBlank()) {
             requestBuilder.header("Cookie", combinedCookie);
         }
-        var response = http.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+        var response = PlatformHttp.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
         var json = JsonParser.parseString(response.body()).getAsJsonObject();
         if (optInt(json, "code", -1) != 0) {
             throw new IllegalStateException(optString(json, "message", "获取番剧信息失败"));
@@ -134,7 +133,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
             params.put("platform", "web");
             BilibiliWbiSign.sign(params);
             var api = "https://api.bilibili.com/x/v3/fav/resource/list?" + toQueryString(params);
-            var requestBuilder = HttpRequest.newBuilder()
+            var requestBuilder = PlatformHttp.request()
                     .uri(URI.create(api))
                     .header("User-Agent", UA)
                     .header("Referer", "https://www.bilibili.com/");
@@ -142,7 +141,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
             if (!combinedCookie.isBlank()) {
                 requestBuilder.header("Cookie", combinedCookie);
             }
-            var response = http.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+            var response = PlatformHttp.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
             var json = JsonParser.parseString(response.body()).getAsJsonObject();
             if (optInt(json, "code", -1) != 0) {
                 throw new IllegalStateException(optString(json, "message", "获取收藏夹信息失败"));
@@ -185,7 +184,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
     /** 根据视频 BV 查询所属合集(ugc_season)或多分P,均不存在则 empty。 */
     private Optional<MediaCollection> resolveVideoCollection(String bvid) throws Exception {
         var api = "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid;
-        var requestBuilder = HttpRequest.newBuilder()
+        var requestBuilder = PlatformHttp.request()
                 .uri(URI.create(api))
                 .header("User-Agent", UA)
                 .header("Referer", "https://www.bilibili.com/");
@@ -193,7 +192,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
         if (!combinedCookie.isBlank()) {
             requestBuilder.header("Cookie", combinedCookie);
         }
-        var response = http.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+        var response = PlatformHttp.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
         var json = JsonParser.parseString(response.body()).getAsJsonObject();
         if (optInt(json, "code", -1) != 0) {
             return Optional.empty();

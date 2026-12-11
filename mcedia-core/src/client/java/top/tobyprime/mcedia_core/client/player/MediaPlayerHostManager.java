@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 import top.tobyprime.mcedia.api.config.DecoderConfiguration;
 import top.tobyprime.mcedia.api.decoder.metrics.DecoderMetrics;
 import top.tobyprime.mcedia.api.player.PlaybackState;
+import top.tobyprime.mcedia.decoder.ffmpeg.internal.DirectBufferPool;
 import top.tobyprime.mcedia.player.config.Configs;
 import top.tobyprime.mcedia_core.client.renderer.MediaTextureImpl;
 import top.tobyprime.mcedia_core.client.renderer.McediaRenderer;
@@ -17,12 +18,12 @@ import top.tobyprime.mcedia_core.client.renderer.McediaRenderer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class MediaPlayerHostManager {
 
@@ -35,10 +36,17 @@ public final class MediaPlayerHostManager {
     private final Map<Integer, PlayerHost> hostsById = new LinkedHashMap<>();
     private final Map<PlayerHost, Integer> hostIds = new LinkedHashMap<>();
     private int nextHostId = 1;
+    /** == hosts.size()；只在 lock 内写，tick 热路径无锁读取，用于无 host 时 O(1) 早退。 */
+    private volatile int liveHostCount;
     private static final int HYSTERESIS_TICKS = 60; // 1s 滞回，防止状态频繁切换
-    private final Map<PlayerHost, DecoderResidencyState> residencyStates = new HashMap<>();
-    private final Map<PlayerHost, Integer> lastTransitionTicks = new HashMap<>();
+    // 销毁可能来自非渲染线程（断线/停止事件），故用并发 Map
+    private final Map<PlayerHost, DecoderResidencyState> residencyStates = new ConcurrentHashMap<>();
+    private final Map<PlayerHost, Integer> lastTransitionTicks = new ConcurrentHashMap<>();
     private int currentTick; // 全局帧计数器
+    // 上次上报的解码器驻留计数（-1 = 尚未上报），仅在计数变化时通知 metrics
+    private int lastReportedActive = -1;
+    private int lastReportedThrottled = -1;
+    private int lastReportedSuspended = -1;
 
     private MediaPlayerHostManager() {
     }
@@ -51,6 +59,34 @@ public final class MediaPlayerHostManager {
         synchronized (lock) {
             return Collections.unmodifiableSet(new LinkedHashSet<>(hosts));
         }
+    }
+
+    /** O(1)、无锁的 host 数量，避免为计数复制整个集合。 */
+    public int hostCount() {
+        return liveHostCount;
+    }
+
+    /**
+     * 请求销毁并立即销毁所有 host（用于客户端停止 / 断开连接），之后解码器直接内存池进入空闲：
+     * 闲置缓冲立即释放，异步关闭中的解码器晚归还的帧也会直接释放而不再入池。
+     * 必须在渲染线程调用（会关闭 GL 纹理）。幂等。
+     */
+    public void destroyAllHosts() {
+        PlayerHost[] snapshot = snapshotHosts();
+        for (var host : snapshot) {
+            requestDestroy(host);
+        }
+        drainPendingDestroyHosts();
+        synchronized (lock) {
+            if (hosts.isEmpty()) {
+                DirectBufferPool.enterIdle();
+            }
+        }
+    }
+
+    /** 断开连接：销毁所有 host 并释放解码器直接内存池。 */
+    public void onDisconnect() {
+        destroyAllHosts();
     }
 
     public PlayerHost createHost() {
@@ -115,9 +151,15 @@ public final class MediaPlayerHostManager {
                 host.getPlayer().setDecoderConfiguration(decoderConfiguration);
             }
             var hostId = nextHostId++;
+            boolean wasEmpty = hosts.isEmpty();
             hosts.add(host);
+            liveHostCount = hosts.size();
             hostsById.put(hostId, host);
             hostIds.put(host, hostId);
+            if (wasEmpty) {
+                // 与 destroyHostNow 的 enterIdle 同在 lock 内，保证空闲状态与 host 数量一致
+                DirectBufferPool.exitIdle();
+            }
             LOGGER.info("Created media player host hostId={}", hostId);
             return new HostHandle(hostId, host);
         }
@@ -140,10 +182,16 @@ public final class MediaPlayerHostManager {
     }
 
     public void tickVideo(@Nullable Frustum frustum) {
+        currentTick++;
+        if (liveHostCount == 0) {
+            // 无 host：O(1)，不加锁、不复制集合
+            publishDecoderStateIfChanged(0, 0, 0);
+            return;
+        }
+
         ProfilerFiller profiler = Profiler.get();
         profiler.push("hostsVideo");
 
-        currentTick++;
         McediaRenderer.get().cleanup();
         var snapshot = snapshotHosts();
 
@@ -192,16 +240,30 @@ public final class MediaPlayerHostManager {
             applyResidencyState(host, targetState, candidate.visible());
             host.tickVideo();
         }
-        DecoderMetrics.tracker().onDecoderStateChanged(
-                "active=" + activeCount + ",throttled=" + throttledCount + ",suspended=" + suspendedCount);
+        publishDecoderStateIfChanged(activeCount, throttledCount, suspendedCount);
 
         drainPendingDestroyHosts();
         profiler.pop();
     }
 
+    /** 仅在计数变化时通知 metrics（避免每帧拼接字符串 + 解析）。仅在渲染线程调用。 */
+    void publishDecoderStateIfChanged(int active, int throttled, int suspended) {
+        if (active == lastReportedActive && throttled == lastReportedThrottled && suspended == lastReportedSuspended) {
+            return;
+        }
+        lastReportedActive = active;
+        lastReportedThrottled = throttled;
+        lastReportedSuspended = suspended;
+        DecoderMetrics.tracker().onDecoderStateChanged(active, throttled, suspended);
+    }
+
     private static HostCandidate buildCandidate(PlayerHost host, @Nullable Frustum frustum) {
         double nearestDistanceSq = Double.POSITIVE_INFINITY;
         boolean visible = false;
+        if (!host.hasPeripherals()) {
+            // 空闲 host：O(1) 跳过，不复制外设集合
+            return new HostCandidate(host, false, nearestDistanceSq, false);
+        }
         for (var peripheral : host.getPeripherals()) {
             if (!peripheral.isActive()) {
                 continue;
@@ -286,16 +348,19 @@ public final class MediaPlayerHostManager {
 
     /** 视锥外时直接跳过上传；可见时按 throttled 状态做 15fps 节流。 */
     private static void applyTextureUploadState(PlayerHost host, boolean visible, boolean throttled) {
-        try {
-            if (host.getTexture() instanceof MediaTextureImpl tex) {
-                tex.setUploadEnabled(visible);
-                tex.setUploadThrottled(visible && throttled);
-            }
-        } catch (Exception ignored) {
+        // 仅作用于已存在的纹理；不为空闲 host 创建纹理
+        MediaTextureImpl tex = host.peekTexture();
+        if (tex != null) {
+            tex.setUploadEnabled(visible);
+            tex.setUploadThrottled(visible && throttled);
         }
     }
 
     public void tickAudio() {
+        if (liveHostCount == 0) {
+            // 无 host：O(1)，不加锁、不复制集合
+            return;
+        }
         McediaRenderer.get().cleanup();
         var snapshot = snapshotHosts();
 
@@ -344,15 +409,26 @@ public final class MediaPlayerHostManager {
                 pendingDestroyHosts.remove(host);
                 return;
             }
+            liveHostCount = hosts.size();
             hostId = hostIds.remove(host);
             if (hostId != null) {
                 hostsById.remove(hostId);
             }
             pendingDestroyHosts.remove(host);
+            if (hosts.isEmpty()) {
+                // 最后一个 host：在销毁前进入空闲，使本次及异步关闭中晚归还的帧缓冲直接释放
+                DirectBufferPool.enterIdle();
+            }
         }
         residencyStates.remove(host);
         lastTransitionTicks.remove(host);
-        host.destroyNow();
+        try {
+            host.destroyNow();
+        } catch (RuntimeException e) {
+            // 单个 host 销毁失败不能阻断其余 host 的销毁
+            LOGGER.warn("Failed to destroy media player host hostId={}", hostId, e);
+            return;
+        }
         LOGGER.info("Destroyed media player host hostId={}", hostId);
     }
 

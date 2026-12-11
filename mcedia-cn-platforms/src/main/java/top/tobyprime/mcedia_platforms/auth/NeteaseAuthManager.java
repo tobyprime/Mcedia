@@ -1,5 +1,6 @@
 package top.tobyprime.mcedia_platforms.auth;
 
+import top.tobyprime.mcedia_platforms.http.PlatformHttp;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import org.slf4j.Logger;
@@ -23,7 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -48,7 +48,7 @@ public final class NeteaseAuthManager {
     private static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
     private static final NeteaseAuthManager INSTANCE = new NeteaseAuthManager();
 
-    private final HttpClient httpClient = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
+    private final HttpClient httpClient = PlatformHttp.noRedirects();
     private final Gson gson = new Gson();
     private volatile NeteaseAccountStatus accountStatus = new NeteaseAccountStatus(false, false, "游客");
     private final List<NeteaseAccountStatusUpdateEventHandler> handlers = new ArrayList<>();
@@ -99,7 +99,7 @@ public final class NeteaseAuthManager {
             return CompletableFuture.completedFuture("无本地登录数据");
         }
 
-        var request = HttpRequest.newBuilder()
+        var request = PlatformHttp.request()
                 .uri(URI.create("https://music.163.com/api/v1/user/info"))
                 .header("User-Agent", UA)
                 .header("Cookie", cookie)
@@ -141,7 +141,7 @@ public final class NeteaseAuthManager {
                 .build();
 
         LOGGER.info("loginAsync: 开始网易云扫码登录流程");
-        var request = HttpRequest.newBuilder()
+        var request = PlatformHttp.request()
                 .uri(URI.create("https://music.163.com/api/login/qrcode/unikey"))
                 .header("User-Agent", UA)
                 .header("Content-Type", "application/x-www-form-urlencoded")
@@ -173,11 +173,13 @@ public final class NeteaseAuthManager {
                 .exceptionally(err -> {
                     LOGGER.error("loginAsync: 登录流程异常", err);
                     return "登录失败: " + err.getMessage();
-                });
+                })
+                // 登录专用客户端仅服务本次扫码流程，结束（成功/失败/超时）后立即关闭释放连接与线程
+                .whenComplete((message, err) -> loginHttpClient.shutdownNow());
     }
 
     private CompletableFuture<Void> waitForScanQrCodeAsync(String unikey, HttpClient loginHttpClient, CookieStore loginCookieStore) {
-        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        ScheduledExecutorService scheduler = QrLoginScheduler.create("mcedia-netease-qr-login");
         CompletableFuture<Void> future = new CompletableFuture<>();
         long startTime = System.currentTimeMillis();
         AtomicReference<ScheduledFuture<?>> holder = new AtomicReference<>();
@@ -197,7 +199,7 @@ public final class NeteaseAuthManager {
                     throw new IllegalStateException("登录超时");
                 }
 
-                var request = HttpRequest.newBuilder()
+                var request = PlatformHttp.request()
                         .uri(URI.create("https://music.163.com/api/login/qrcode/client/login"))
                         .header("User-Agent", UA)
                         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -211,7 +213,7 @@ public final class NeteaseAuthManager {
                 // 801 等待扫码，802 已扫码待确认，803 授权成功，800 二维码已过期
                 if (code == 803) {
                     var fullCookie = collectLoginCookies(loginCookieStore, response.headers().allValues("Set-Cookie"));
-                    if (!NeteaseCookie.isLoggedIn() || fullCookie.isBlank()) {
+                    if (!NeteaseCookie.hasLoginCookie(fullCookie)) {
                         throw new IllegalStateException("登录成功，但未能获取完整的账号 Cookie");
                     }
                     NeteaseCookie.saveCookies(fullCookie);

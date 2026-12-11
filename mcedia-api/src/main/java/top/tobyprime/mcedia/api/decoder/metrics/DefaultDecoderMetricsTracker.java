@@ -116,6 +116,14 @@ public class DefaultDecoderMetricsTracker implements DecoderMetricsTracker {
     }
 
     @Override
+    public void onDecoderStateChanged(int active, int throttled, int suspended) {
+        activeDecoderCount.set(active);
+        throttledDecoderCount.set(throttled);
+        suspendedDecoderCount.set(suspended);
+        decoderStateTransitions.increment();
+    }
+
+    @Override
     public void onDecoderStateChanged(String state) {
         activeDecoderCount.set(0);
         throttledDecoderCount.set(0);

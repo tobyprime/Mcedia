@@ -1,6 +1,7 @@
 package top.tobyprime.mcedia_core.client.renderer;
 
 import com.mojang.blaze3d.vertex.PoseStack;
+import top.tobyprime.mcedia_core.client.danmaku.runtime.PlayerScreenDanmakuSession;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -128,7 +129,7 @@ public final class PlayerScreenEntityRenderer {
     }
 
     private static void submitDanmaku(State state, PoseStack poseStack, SubmitNodeCollector submitNodeCollector) {
-        if (!Configs.DANMAKU_VISIBLE || !state.danmakuVisible || state.media == null || state.width <= 0.0F || state.height <= 0.0F) {
+        if (!Configs.DANMAKU_VISIBLE || !state.danmakuVisible || state.media == null || state.danmakuSession == null || state.width <= 0.0F || state.height <= 0.0F) {
             return;
         }
         Font font = Minecraft.getInstance().font;
@@ -463,7 +464,7 @@ public final class PlayerScreenEntityRenderer {
         public boolean danmakuVisible = true;
         public boolean progressBarVisible = true;
         public @Nullable String statusText;
-        public top.tobyprime.mcedia_core.client.danmaku.runtime.PlayerScreenDanmakuSession danmakuSession = new top.tobyprime.mcedia_core.client.danmaku.runtime.PlayerScreenDanmakuSession();
+        public @Nullable PlayerScreenDanmakuSession danmakuSession;
     }
 
     static int applyMinimumBrightness(int lightCoords, int minBrightness) {

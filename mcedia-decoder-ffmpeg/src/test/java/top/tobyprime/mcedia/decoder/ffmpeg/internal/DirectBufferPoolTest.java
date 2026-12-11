@@ -150,6 +150,84 @@ class DirectBufferPoolTest {
         assertEquals(0, DirectBufferPool.poolStatsForTests().retainedBuffers());
     }
 
+    @Test
+    void clearRetainedDropsIdleBuffers() {
+        ByteBuffer buf = DirectBufferPool.allocBytes(1024);
+        DirectBufferPool.release(buf);
+        assertTrue(DirectBufferPool.poolStatsForTests().retainedBuffers() > 0);
+
+        DirectBufferPool.clearRetained();
+
+        assertEquals(0, DirectBufferPool.poolStatsForTests().retainedBuffers());
+        assertEquals(0L, DirectBufferPool.poolStatsForTests().retainedBytes());
+    }
+
+    @Test
+    void enterIdleDropsRetainedBuffersImmediately() {
+        ByteBuffer buf = DirectBufferPool.allocBytes(2048);
+        DirectBufferPool.release(buf);
+        assertEquals(1, DirectBufferPool.poolStatsForTests().retainedBuffers());
+
+        DirectBufferPool.enterIdle();
+
+        assertTrue(DirectBufferPool.isIdle());
+        assertEquals(0, DirectBufferPool.poolStatsForTests().retainedBuffers());
+        assertEquals(0L, DirectBufferPool.poolStatsForTests().retainedBytes());
+    }
+
+    @Test
+    void lateReleaseFromAsyncCloserWhileIdleIsFreedNotPooled() throws Exception {
+        // 模拟：解码器在异步关闭前租用了帧缓冲，主线程先进入空闲，IO 线程随后才归还。
+        int ownedBefore = DirectBufferPool.poolStatsForTests().ownedBuffers();
+        ByteBuffer bytes = DirectBufferPool.allocBytes(4096);
+        ShortBuffer shorts = DirectBufferPool.allocShorts(512);
+        assertEquals(ownedBefore + 2, DirectBufferPool.poolStatsForTests().ownedBuffers());
+
+        DirectBufferPool.enterIdle();
+
+        Thread closer = new Thread(() -> {
+            DirectBufferPool.release(bytes);
+            DirectBufferPool.release(shorts);
+        }, "async-closer");
+        closer.start();
+        closer.join(5_000);
+        assertFalse(closer.isAlive());
+
+        var stats = DirectBufferPool.poolStatsForTests();
+        assertEquals(0, stats.retainedBuffers());
+        assertEquals(0L, stats.retainedBytes());
+        assertEquals(ownedBefore, stats.ownedBuffers());
+    }
+
+    @Test
+    void allocationStillWorksWhileIdleAndExitIdleResumesPooling() {
+        DirectBufferPool.enterIdle();
+        ByteBuffer whileIdle = DirectBufferPool.allocBytes(100);
+        assertEquals(100, whileIdle.limit());
+        DirectBufferPool.release(whileIdle);
+        assertEquals(0, DirectBufferPool.poolStatsForTests().retainedBuffers());
+
+        DirectBufferPool.exitIdle();
+        assertFalse(DirectBufferPool.isIdle());
+
+        ByteBuffer active = DirectBufferPool.allocBytes(100);
+        DirectBufferPool.release(active);
+        assertEquals(1, DirectBufferPool.poolStatsForTests().retainedBuffers());
+        ByteBuffer reused = DirectBufferPool.allocBytes(100);
+        assertSame(active, reused);
+        DirectBufferPool.release(reused);
+    }
+
+    @Test
+    void idleTransitionsAreIdempotent() {
+        DirectBufferPool.enterIdle();
+        DirectBufferPool.enterIdle();
+        assertTrue(DirectBufferPool.isIdle());
+        DirectBufferPool.exitIdle();
+        DirectBufferPool.exitIdle();
+        assertFalse(DirectBufferPool.isIdle());
+    }
+
     private static boolean isPowerOfTwoOrZero(int value) {
         return value == 0 || (value & (value - 1)) == 0;
     }

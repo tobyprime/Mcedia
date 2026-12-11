@@ -13,14 +13,21 @@ import top.tobyprime.mcedia.player.internal.processors.VideoProcessor;
 import top.tobyprime.mcedia.player.runtime.McediaExecutors;
 
 import java.lang.reflect.Field;
+import java.util.List;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -308,6 +315,63 @@ class SingleMediaPlayerTest {
         assertEquals(1, mediaPlay.resumeCount.get());
     }
 
+    /// supplier 在 thenApply 挂上之前就已完成时，同步 thenApply 会在调用线程（客户端主线程）执行阻塞的 open()。
+    /// 用"在独立线程执行并等待其结束"的执行器稳定复现这一时序。
+    @Test
+    void playAsyncNeverOpensOnCallingThreadWhenSupplierCompletesFirst() throws Exception {
+        ExecutorService original = McediaExecutors.ioExecutor;
+        var handoff = new HandoffExecutorService();
+        McediaExecutors.ioExecutor = handoff;
+        try {
+            var openThread = new AtomicReference<Thread>();
+            var player = new SingleMediaPlayer() {
+                @Override
+                MediaPlayImpl createMediaPlay(Media media) {
+                    return new OpenRecordingMediaPlay(openThread, null, null);
+                }
+            };
+
+            player.playAsync(TestMedia::new).get(5, TimeUnit.SECONDS);
+
+            assertNotNull(openThread.get());
+            assertNotSame(Thread.currentThread(), openThread.get(), "open() must not run on the calling thread");
+        } finally {
+            McediaExecutors.ioExecutor = original;
+            handoff.shutdownNow();
+        }
+    }
+
+    /// open() 阻塞期间 close()：open 返回后不能继续把已关闭的 play 当作当前媒体播放。
+    @Test
+    void closeWhileOpenIsBlockedDoesNotResumeClosedMediaPlay() throws Exception {
+        var openEntered = new CountDownLatch(1);
+        var releaseOpen = new CountDownLatch(1);
+        var created = new AtomicReference<OpenRecordingMediaPlay>();
+        var player = new SingleMediaPlayer() {
+            @Override
+            MediaPlayImpl createMediaPlay(Media media) {
+                var play = new OpenRecordingMediaPlay(new AtomicReference<>(), openEntered, releaseOpen);
+                created.set(play);
+                return play;
+            }
+        };
+
+        var future = player.playAsync(TestMedia::new);
+        assertTrue(openEntered.await(5, TimeUnit.SECONDS));
+        var play = created.get();
+
+        player.close();
+        waitUntil(() -> play.closeCount.get() == 1);
+        releaseOpen.countDown();
+        waitUntil(() -> play.openExited.get());
+        Thread.sleep(200);
+
+        assertFalse(play.playedAfterClose.get(), "closed media play must not be resumed after open returns");
+        assertTrue(future.isCompletedExceptionally());
+        assertNull(player.getMedia());
+        assertEquals(PlaybackState.IDLE, player.getPlaybackState());
+    }
+
     private static void setField(Object target, String name, Object value) throws Exception {
         Field field = target.getClass().getDeclaredField(name);
         field.setAccessible(true);
@@ -412,6 +476,96 @@ class SingleMediaPlayerTest {
                 Thread.currentThread().interrupt();
             }
             super.seek(time);
+        }
+    }
+
+    private static final class OpenRecordingMediaPlay extends MediaPlayImpl {
+        private final AtomicReference<Thread> openThread;
+        private final CountDownLatch openEntered;
+        private final CountDownLatch releaseOpen;
+        final AtomicInteger closeCount = new AtomicInteger();
+        final AtomicBoolean openExited = new AtomicBoolean();
+        final AtomicBoolean playedAfterClose = new AtomicBoolean();
+
+        private OpenRecordingMediaPlay(AtomicReference<Thread> openThread, CountDownLatch openEntered, CountDownLatch releaseOpen) {
+            super(new TestMedia(), new AudioProcessor(), new VideoProcessor());
+            this.openThread = openThread;
+            this.openEntered = openEntered;
+            this.releaseOpen = releaseOpen;
+        }
+
+        @Override
+        public void open(DecoderConfiguration decoderConfiguration) {
+            openThread.set(Thread.currentThread());
+            try {
+                if (openEntered != null) {
+                    openEntered.countDown();
+                }
+                if (releaseOpen != null) {
+                    releaseOpen.await(5, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                openExited.set(true);
+            }
+        }
+
+        @Override
+        public void play() {
+            if (closeCount.get() > 0) {
+                playedAfterClose.set(true);
+            }
+            super.play();
+        }
+
+        @Override
+        public void close() {
+            closeCount.incrementAndGet();
+            super.close();
+        }
+    }
+
+    /** 在独立线程上执行任务并等待其结束后才返回，用于稳定复现"阶段在挂接前已完成"的时序。 */
+    private static final class HandoffExecutorService extends AbstractExecutorService {
+        private volatile boolean shutdown;
+
+        @Override
+        public void execute(Runnable command) {
+            Thread worker = new Thread(command, "test-io-handoff");
+            worker.setDaemon(true);
+            worker.start();
+            try {
+                worker.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        @Override
+        public void shutdown() {
+            shutdown = true;
+        }
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            shutdown = true;
+            return List.of();
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return shutdown;
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return shutdown;
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return true;
         }
     }
 

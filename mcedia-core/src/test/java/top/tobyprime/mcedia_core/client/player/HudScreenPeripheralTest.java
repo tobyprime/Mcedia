@@ -1,7 +1,8 @@
 package top.tobyprime.mcedia_core.client.player;
 
-import net.minecraft.resources.Identifier;
 import org.junit.jupiter.api.Test;
+import top.tobyprime.mcedia.api.player.PlaybackState;
+import top.tobyprime.mcedia.decoder.ffmpeg.internal.DirectBufferPool;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -81,6 +82,24 @@ class HudScreenPeripheralTest {
     void getTextureReturnsNullWhenNoHost() {
         var p = new HudScreenPeripheral();
         assertNull(p.getTexture());
+    }
+
+    @Test
+    void getTextureReturnsNullWhileHostIsBeingDestroyed() {
+        var manager = MediaPlayerHostManager.get();
+        var host = manager.createHost();
+        try {
+            var p = new HudScreenPeripheral();
+            p.setPlayerHost(host);
+            // 销毁已请求但尚未在下一 tick 执行：渲染线程此时仍可能经外设读到该 host。
+            assertTrue(manager.requestDestroy(host));
+
+            assertNull(assertDoesNotThrow(p::getTexture));
+            assertEquals(PlaybackState.IDLE, p.getPlaybackState());
+        } finally {
+            manager.destroyAllHosts();
+            DirectBufferPool.exitIdle();
+        }
     }
 
     @Test

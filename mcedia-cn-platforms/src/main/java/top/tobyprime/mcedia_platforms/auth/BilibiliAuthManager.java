@@ -1,5 +1,6 @@
 package top.tobyprime.mcedia_platforms.auth;
 
+import top.tobyprime.mcedia_platforms.http.PlatformHttp;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import org.slf4j.Logger;
@@ -23,7 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -36,7 +36,7 @@ public final class BilibiliAuthManager {
     private static final long LOGIN_TIMEOUT_MILLIS = 180_000L;
     private static final BilibiliAuthManager INSTANCE = new BilibiliAuthManager();
 
-    private final HttpClient httpClient = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
+    private final HttpClient httpClient = PlatformHttp.noRedirects();
     private final Gson gson = new Gson();
     private volatile BilibiliAccountStatus accountStatus = new BilibiliAccountStatus(false, false, "游客");
     private final List<BilibiliAccountStatusUpdateEventHandler> handlers = new ArrayList<>();
@@ -81,7 +81,7 @@ public final class BilibiliAuthManager {
             return CompletableFuture.completedFuture("无本地登录数据");
         }
 
-        var request = HttpRequest.newBuilder()
+        var request = PlatformHttp.request()
                 .uri(URI.create("https://api.bilibili.com/x/web-interface/nav"))
                 .header("User-Agent", "Mozilla/5.0")
                 .header("Cookie", cookie)
@@ -123,7 +123,7 @@ public final class BilibiliAuthManager {
                 .build();
 
         LOGGER.info("loginAsync: 开始B站登录流程");
-        var request = HttpRequest.newBuilder()
+        var request = PlatformHttp.request()
                 .uri(URI.create("https://passport.bilibili.com/x/passport-login/web/qrcode/generate?source=main-fe-header"))
                 .header("User-Agent", "Mozilla/5.0")
                 .GET()
@@ -164,11 +164,13 @@ public final class BilibiliAuthManager {
                 .exceptionally(err -> {
                     LOGGER.error("loginAsync: 登录流程异常", err);
                     return "登录失败: " + err.getMessage();
-                });
+                })
+                // 登录专用客户端仅服务本次扫码流程，结束（成功/失败/超时）后立即关闭释放连接与线程
+                .whenComplete((message, err) -> loginHttpClient.shutdownNow());
     }
 
     private CompletableFuture<Void> waitForScanQrCodeAsync(String qrcodeKey, HttpClient loginHttpClient, CookieStore loginCookieStore) {
-        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        ScheduledExecutorService scheduler = QrLoginScheduler.create("mcedia-bilibili-qr-login");
         CompletableFuture<Void> future = new CompletableFuture<>();
         long startTime = System.currentTimeMillis();
         AtomicReference<ScheduledFuture<?>> holder = new AtomicReference<>();
@@ -188,7 +190,7 @@ public final class BilibiliAuthManager {
                     throw new IllegalStateException("登录超时");
                 }
 
-                var request = HttpRequest.newBuilder()
+                var request = PlatformHttp.request()
                         .uri(URI.create("https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=" + qrcodeKey + "&source=main-fe-header"))
                         .header("User-Agent", "Mozilla/5.0")
                         .GET()
