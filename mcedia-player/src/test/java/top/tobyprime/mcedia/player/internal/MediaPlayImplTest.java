@@ -157,6 +157,87 @@ class MediaPlayImplTest {
         assertFalse(fast.closed);
     }
 
+    /// 解码器跳转阻塞在网络上时 close() 必须立即返回（跳转不再持有播放对象锁做 I/O），
+    /// 且迟到完成的跳转不得再改动已关闭对象的时钟。
+    @Test
+    void closeIsNotBlockedByDecoderSeekInProgress() throws Exception {
+        var decoder = new BlockingSeekDecoder();
+        var player = new MediaPlayImpl(new TestMedia(), new AudioProcessor(), new VideoProcessor());
+        player.decoder = decoder;
+        var seeking = CompletableFuture.runAsync(() -> player.seek(5_000_000L), daemonExecutor("test-seek"));
+        assertTrue(decoder.seekEntered.await(1, TimeUnit.SECONDS));
+
+        var closing = CompletableFuture.runAsync(player::close, daemonExecutor("test-close"));
+        closing.get(1, TimeUnit.SECONDS);
+        assertTrue(decoder.closed, "close() 应直接关闭正在跳转的解码器");
+
+        decoder.releaseSeek.countDown();
+        seeking.get(2, TimeUnit.SECONDS);
+        assertEquals(0L, player.getEstimatedTime(), "关闭后完成的跳转不得再改动时钟");
+        assertNull(player.decoder);
+    }
+
+    /// close() 是终态：迟到的 open 直接被拒绝，不创建解码器。
+    @Test
+    void openAfterCloseIsRejectedWithoutCreatingDecoder() {
+        var player = new RetryableMediaPlayImpl(new TestMedia(), new AudioProcessor(), new VideoProcessor(), new StubDecoder());
+
+        player.close();
+
+        assertThrows(CancellationException.class, () -> player.open(config()));
+        assertEquals(0, player.createCount);
+        assertNull(player.decoder);
+        assertTrue(player.isClosed());
+    }
+
+    /// 共享输出归属转交后，旧对象的 setSpeed/seek/pause/play/tick/open/close 都不能碰到新对象的音视频输出，
+    /// 旧对象迟到打开的解码器必须被关闭。
+    @Test
+    void playThatLostOutputOwnershipCannotTouchSharedOutputs() throws Exception {
+        var audio = new AudioProcessor();
+        var video = new VideoProcessor();
+        var outputs = new PlaybackOutputs(audio, video);
+        var decoderA = new StubDecoder();
+        var lateDecoder = new StubDecoder();
+        var decoderB = new StubDecoder();
+        var oldPlay = new RetryableMediaPlayImpl(new TestMedia(), outputs, decoderA, lateDecoder);
+        var newPlay = new RetryableMediaPlayImpl(new TestMedia(), outputs, decoderB);
+
+        outputs.transferTo(oldPlay);
+        oldPlay.open(config());
+        assertSame(decoderA.getAudioStream(), getField(audio, AudioProcessor.class, "stream"));
+
+        outputs.transferTo(newPlay);
+        newPlay.open(config());
+        newPlay.setSpeed(1.25D);
+
+        oldPlay.setSpeed(3.0D);
+        oldPlay.seek(9_000_000L);
+        oldPlay.pause();
+        oldPlay.play();
+        oldPlay.tickAudio();
+        oldPlay.tickVideo();
+        assertThrows(CancellationException.class, () -> oldPlay.open(config()));
+        assertTrue(lateDecoder.closed, "不再持有输出的对象迟到打开的解码器必须关闭");
+        oldPlay.close();
+        oldPlay.resumeDecoder();
+        assertEquals(2, oldPlay.createCount, "已关闭对象的恢复不得创建解码器");
+
+        assertSame(decoderB.getAudioStream(), getField(audio, AudioProcessor.class, "stream"));
+        assertSame(decoderB.getVideoStream(), getField(video, VideoProcessor.class, "stream"));
+        assertEquals(1.25D, (double) getField(audio, AudioProcessor.class, "speed"));
+        assertFalse((boolean) getField(audio, AudioProcessor.class, "paused"));
+        assertTrue(decoderA.closed);
+        assertFalse(decoderB.closed);
+        assertSame(decoderB, newPlay.decoder);
+    }
+
+    private static Object getField(Object target, Class<?> owner, String fieldName) throws Exception {
+        Field field = owner.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return field.get(target);
+    }
+
     private static top.tobyprime.mcedia.api.config.DecoderConfiguration config() {
         return new top.tobyprime.mcedia.api.config.DecoderConfiguration.Builder().build();
     }
@@ -196,6 +277,13 @@ class MediaPlayImplTest {
 
         private RetryableMediaPlayImpl(Media media, AudioProcessor audioProcessor, VideoProcessor videoProcessor, Decoder... decoders) {
             super(media, audioProcessor, videoProcessor);
+            for (var decoder : decoders) {
+                this.decoders.addLast(decoder);
+            }
+        }
+
+        private RetryableMediaPlayImpl(Media media, PlaybackOutputs outputs, Decoder... decoders) {
+            super(media, outputs);
             for (var decoder : decoders) {
                 this.decoders.addLast(decoder);
             }
@@ -310,6 +398,22 @@ class MediaPlayImplTest {
             super.close();
             if (failOpenWhenClosed) {
                 releaseOpen.countDown();
+            }
+        }
+    }
+
+    /** seek() 模拟阻塞在网络上，直到测试放行。 */
+    private static final class BlockingSeekDecoder extends StubDecoder {
+        private final CountDownLatch seekEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseSeek = new CountDownLatch(1);
+
+        @Override
+        public void seek(long time) {
+            seekEntered.countDown();
+            try {
+                releaseSeek.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
     }
