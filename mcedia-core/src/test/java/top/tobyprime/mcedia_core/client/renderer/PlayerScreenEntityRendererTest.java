@@ -47,4 +47,9 @@ class PlayerScreenEntityRendererTest {
         assertEquals(0.95F, PlayerScreenEntityRenderer.computeDanmakuDrawBottom(1.0F, 0, 0.2F, 0.1F));
         assertEquals(0.75F, PlayerScreenEntityRenderer.computeDanmakuDrawBottom(1.0F, 1, 0.2F, 0.1F));
     }
+
+    @Test
+    void newRenderStateDoesNotAllocateDanmakuSessionByDefault() {
+        assertEquals(null, PlayerScreenEntityRenderer.createRenderState().danmakuSession);
+    }
 }
