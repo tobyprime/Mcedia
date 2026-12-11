@@ -16,7 +16,7 @@ public final class NeteaseCookie {
     private static final Set<String> COOKIE_ATTRIBUTES = Set.of(
             "domain", "path", "expires", "max-age", "secure", "httponly", "samesite", "priority", "partitioned");
     @Nullable
-    private static String COOKIES;
+    private static volatile String COOKIES;
 
     private NeteaseCookie() {
     }
@@ -31,7 +31,8 @@ public final class NeteaseCookie {
 
     /** 是否已持有网易云登录态 cookie（含 MUSIC_U）。 */
     public static boolean isLoggedIn() {
-        return hasLoginCookie(COOKIES);
+        var cookies = COOKIES;
+        return hasLoginCookie(cookies);
     }
 
     /** 给定 cookie 文本是否包含非空 MUSIC_U。 */
@@ -50,29 +51,29 @@ public final class NeteaseCookie {
 
     /** 提取 weapi 请求所需的 csrf_token（cookie 中 __csrf 字段），缺失时返回空串。 */
     public static String csrfToken() {
-        if (COOKIES == null || COOKIES.isBlank()) {
+        var cookies = COOKIES;
+        if (cookies == null || cookies.isBlank()) {
             return "";
         }
-        String search = CSRF + "=";
-        int index = COOKIES.indexOf(search);
-        if (index < 0) {
-            return "";
+        String prefix = CSRF + "=";
+        for (var token : cookies.split(";")) {
+            var part = token.trim();
+            if (part.startsWith(prefix)) {
+                return part.substring(prefix.length()).trim();
+            }
         }
-        int start = index + search.length();
-        int end = COOKIES.indexOf(';', start);
-        if (end < 0) {
-            end = COOKIES.length();
-        }
-        return COOKIES.substring(start, end).trim();
+        return "";
     }
 
     public static void fromProperties(Properties props) {
-        COOKIES = normalizeForStorage(props.getProperty(COOKIE_KEY, COOKIES));
+        var current = COOKIES;
+        COOKIES = normalizeForStorage(props.getProperty(COOKIE_KEY, current));
     }
 
     public static void writeToProperties(Properties props) {
-        if (COOKIES != null && !COOKIES.isBlank()) {
-            props.setProperty(COOKIE_KEY, COOKIES);
+        var cookies = COOKIES;
+        if (cookies != null && !cookies.isBlank()) {
+            props.setProperty(COOKIE_KEY, cookies);
         }
     }
 

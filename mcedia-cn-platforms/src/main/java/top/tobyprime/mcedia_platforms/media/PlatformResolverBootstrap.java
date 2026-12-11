@@ -22,7 +22,6 @@ import top.tobyprime.mcedia_platforms.danmaku.bilibili.BilibiliDanmakuProvider;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -37,13 +36,12 @@ import java.util.regex.Pattern;
 public final class PlatformResolverBootstrap {
     private static final Logger LOGGER = LoggerFactory.getLogger(PlatformResolverBootstrap.class);
     private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
-    private static final HttpClient HTTP = PlatformHttp.followRedirects();
     interface BilibiliHttpTransport {
         HttpResponse<String> send(HttpRequest request) throws Exception;
     }
 
     private static final BilibiliHttpTransport DEFAULT_BILIBILI_HTTP_TRANSPORT = request ->
-            HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+            PlatformHttp.send(request, HttpResponse.BodyHandlers.ofString());
     private static volatile BilibiliHttpTransport bilibiliHttpTransport = DEFAULT_BILIBILI_HTTP_TRANSPORT;
     private static final String BILIBILI_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
     private static final String DOUYIN_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) EdgiOS/121.0.2277.107 Version/17.0 Mobile/15E148 Safari/604.1";
@@ -258,7 +256,7 @@ public final class PlatformResolverBootstrap {
         var streamUrl = getLiveStreamUrl(realRoomId, cookie);
 
         var roomInfoUrl = "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=" + realRoomId;
-        var infoResponse = HTTP.send(PlatformHttp.request()
+        var infoResponse = PlatformHttp.send(PlatformHttp.request()
                 .uri(URI.create(roomInfoUrl))
                 .header("User-Agent", BILIBILI_UA)
                 .build(), HttpResponse.BodyHandlers.ofString());
@@ -300,7 +298,7 @@ public final class PlatformResolverBootstrap {
 
     private static String getRealRoomId(String roomId) throws Exception {
         var url = "https://api.live.bilibili.com/room/v1/Room/room_init?id=" + roomId;
-        var response = HTTP.send(PlatformHttp.request()
+        var response = PlatformHttp.send(PlatformHttp.request()
                 .uri(URI.create(url))
                 .header("User-Agent", BILIBILI_UA)
                 .build(), HttpResponse.BodyHandlers.ofString());
@@ -367,7 +365,7 @@ public final class PlatformResolverBootstrap {
         if (cookie != null && !cookie.isBlank()) {
             requestBuilder.header("Cookie", cookie);
         }
-        var response = HTTP.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+        var response = PlatformHttp.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() / 100 != 2) {
             throw new IllegalStateException("请求直播API失败, status=" + response.statusCode());
         }
@@ -467,7 +465,7 @@ public final class PlatformResolverBootstrap {
         if (cookie != null && !cookie.isBlank()) {
             detailRequestBuilder.header("Cookie", cookie);
         }
-        var detailResponse = HTTP.send(detailRequestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+        var detailResponse = PlatformHttp.send(detailRequestBuilder.build(), HttpResponse.BodyHandlers.ofString());
         var detailJson = parseObject(detailResponse.body());
         if (optInt(detailJson, "code", -1) != 200) {
             throw new IllegalStateException("获取歌曲信息失败: " + optString(detailJson, "message", ""));
@@ -505,7 +503,7 @@ public final class PlatformResolverBootstrap {
             if (cookie != null && !cookie.isBlank()) {
                 playRequestBuilder.header("Cookie", cookie);
             }
-            var playResponse = HTTP.send(playRequestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+            var playResponse = PlatformHttp.send(playRequestBuilder.build(), HttpResponse.BodyHandlers.ofString());
             var playJson = parseObject(playResponse.body());
             if (optInt(playJson, "code", -1) != 200) {
                 LOGGER.info("Netease playurl level={} rejected: {}", level, optString(playJson, "message", ""));
@@ -621,7 +619,7 @@ public final class PlatformResolverBootstrap {
             throw new IllegalArgumentException("未找到抖音分享链接");
         }
 
-        var firstResponse = HTTP.send(PlatformHttp.request()
+        var firstResponse = PlatformHttp.send(PlatformHttp.request()
                 .uri(URI.create(shareUrl))
                 .header("User-Agent", DOUYIN_UA)
                 .build(), HttpResponse.BodyHandlers.discarding());
@@ -632,7 +630,7 @@ public final class PlatformResolverBootstrap {
         }
 
         var videoPageUrl = "https://www.iesdouyin.com/share/video/" + videoId;
-        var videoPageResponse = HTTP.send(PlatformHttp.request()
+        var videoPageResponse = PlatformHttp.send(PlatformHttp.request()
                 .uri(URI.create(videoPageUrl))
                 .header("User-Agent", DOUYIN_UA)
                 .build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
@@ -1158,7 +1156,7 @@ public final class PlatformResolverBootstrap {
             return normalizedUrl;
         }
 
-        var redirected = HTTP.send(PlatformHttp.request()
+        var redirected = PlatformHttp.send(PlatformHttp.request()
                 .uri(URI.create(normalizedUrl))
                 .header("User-Agent", BILIBILI_UA)
                 .header("Referer", "https://www.bilibili.com/")

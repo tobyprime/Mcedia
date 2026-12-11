@@ -14,7 +14,6 @@ import top.tobyprime.mcedia_platforms.auth.BilibiliCookie;
 import top.tobyprime.mcedia_platforms.auth.BilibiliWbiSign;
 
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.ArrayList;
@@ -41,7 +40,6 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
     private static final int MAX_FAVORITES_ITEMS = 100;
     private static final int MAX_VIDEO_ITEMS = 200;
 
-    private final HttpClient http = PlatformHttp.followRedirects();
 
     @Override
     public Optional<MediaCollection> tryResolveCollection(String target) {
@@ -95,7 +93,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
         if (!combinedCookie.isBlank()) {
             requestBuilder.header("Cookie", combinedCookie);
         }
-        var response = http.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+        var response = PlatformHttp.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
         var json = JsonParser.parseString(response.body()).getAsJsonObject();
         if (optInt(json, "code", -1) != 0) {
             throw new IllegalStateException(optString(json, "message", "获取番剧信息失败"));
@@ -143,7 +141,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
             if (!combinedCookie.isBlank()) {
                 requestBuilder.header("Cookie", combinedCookie);
             }
-            var response = http.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+            var response = PlatformHttp.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
             var json = JsonParser.parseString(response.body()).getAsJsonObject();
             if (optInt(json, "code", -1) != 0) {
                 throw new IllegalStateException(optString(json, "message", "获取收藏夹信息失败"));
@@ -194,7 +192,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
         if (!combinedCookie.isBlank()) {
             requestBuilder.header("Cookie", combinedCookie);
         }
-        var response = http.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+        var response = PlatformHttp.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
         var json = JsonParser.parseString(response.body()).getAsJsonObject();
         if (optInt(json, "code", -1) != 0) {
             return Optional.empty();
