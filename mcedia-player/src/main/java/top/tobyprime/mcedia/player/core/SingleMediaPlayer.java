@@ -48,12 +48,13 @@ public class SingleMediaPlayer implements MediaPlayer {
         seekRequestId.incrementAndGet();
         var requestId = loadRequestId.incrementAndGet();
         loadError = null;
-        var newFuture = CompletableFuture.supplyAsync(mediaSupplier, McediaExecutors.ioExecutor).thenApply(media -> {
+        // 打开阶段必须显式异步：supplier 很快完成时，同步的 thenApply 会在调用线程（客户端主线程）上执行阻塞的 open()
+        var newFuture = CompletableFuture.supplyAsync(mediaSupplier, McediaExecutors.ioExecutor).thenApplyAsync(media -> {
             if (requestId != loadRequestId.get()) {
                 throw new CancellationException("stale media load request");
             }
 
-            var play = new MediaPlayImpl(media, audioProcessor, videoProcessor);
+            var play = createMediaPlay(media);
 
             MediaPlayImpl preMedia;
             lock.lock();
@@ -73,13 +74,25 @@ public class SingleMediaPlayer implements MediaPlayer {
                 preMedia.close();
             }
 
-            play.open(decoderConfiguration);
+            // open() 期间若被 close() 或更新的 playAsync 取代，MediaPlayImpl 会自行丢弃新解码器并抛出 CancellationException；
+            // 取代方负责关闭 play 本身。
+            try {
+                play.open(decoderConfiguration);
+            } catch (CancellationException e) {
+                if (!isCurrentLoad(requestId, play)) {
+                    throw e;
+                }
+                // 仍是当前加载：被同一 play 上更新的 open（如 setDecoderConfiguration）取代，由那次 open 安装解码器
+            }
+            if (!isCurrentLoad(requestId, play)) {
+                throw new CancellationException("stale media load request");
+            }
             play.setSpeed(speed);
             if (paused) play.pause();
             else play.play();
             reconcileTargetState(play);
             return (MediaPlay) play;
-        });
+        }, McediaExecutors.ioExecutor);
         var preFuture = this.loadFuture.getAndSet(newFuture);
         if (preFuture != null && !preFuture.isDone()) {
             preFuture.cancel(true);
@@ -91,6 +104,20 @@ public class SingleMediaPlayer implements MediaPlayer {
             }
         });
         return trackedFuture;
+    }
+
+    /** 创建本次加载使用的 MediaPlayImpl；包内可见以便测试替换。 */
+    MediaPlayImpl createMediaPlay(Media media) {
+        return new MediaPlayImpl(media, audioProcessor, videoProcessor);
+    }
+
+    private boolean isCurrentLoad(long requestId, MediaPlayImpl play) {
+        lock.lock();
+        try {
+            return requestId == loadRequestId.get() && mediaPlay == play;
+        } finally {
+            lock.unlock();
+        }
     }
 
     public @Nullable MediaPlay getMedia() {
@@ -197,7 +224,8 @@ public class SingleMediaPlayer implements MediaPlayer {
             this.lock.unlock();
         }
         if (target != null) {
-            McediaExecutors.ioExecutor.execute(target::close);
+            // 清理走独立线程池：不能排在慢网络的 open/seek 后面饿死
+            McediaExecutors.cleanupExecutor.execute(target::close);
         }
         decoderSuspended = false;
         loadError = null;
@@ -268,7 +296,12 @@ public class SingleMediaPlayer implements MediaPlayer {
             } finally {
                 this.lock.unlock();
             }
-            target.open(this.decoderConfiguration);
+            try {
+                target.open(this.decoderConfiguration);
+            } catch (CancellationException ignored) {
+                // 打开期间被 close() 或更新的打开取代，由取代方负责后续状态
+                return;
+            }
             reconcileTargetState(target);
         });
     }
@@ -417,7 +450,12 @@ public class SingleMediaPlayer implements MediaPlayer {
             return;
         }
         if (target.isDecoderSuspended()) {
-            target.resumeDecoder();
+            try {
+                target.resumeDecoder();
+            } catch (CancellationException ignored) {
+                // 恢复期间被 close() 或更新的打开取代，后续状态由取代方负责
+                return;
+            }
         }
         target.setLowOverhead(desiredLowOverhead);
         target.setRuntimeVideoEnabled(desiredRuntimeVideoEnabled);
