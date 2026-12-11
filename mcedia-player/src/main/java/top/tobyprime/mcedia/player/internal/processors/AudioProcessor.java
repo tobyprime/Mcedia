@@ -5,7 +5,6 @@ import org.jetbrains.annotations.Nullable;
 import top.tobyprime.mcedia.api.audio.AudioFrame;
 import top.tobyprime.mcedia.api.audio.AudioSource;
 import top.tobyprime.mcedia.api.stream.FrameStream;
-import top.tobyprime.mcedia.player.runtime.McediaExecutors;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -25,7 +24,8 @@ public class AudioProcessor {
     private final Executor closeExecutor;
 
     public AudioProcessor() {
-        this(McediaExecutors.ioExecutor);
+        // Releasing a frame is local bookkeeping, not blocking media I/O.
+        this(Runnable::run);
     }
 
     AudioProcessor(Executor closeExecutor) {
@@ -93,9 +93,10 @@ public class AudioProcessor {
     }
 
     public void setSpeed(double speed) {
-        this.speed = speed;
         lock.lock();
         try {
+            // 与 bindAudioSources 读取 speed 在同一把锁内，避免新绑定的声源拿到旧速度。
+            this.speed = speed;
             for (var source : audioSources) {
                 source.setSpeed(speed);
             }
@@ -105,9 +106,10 @@ public class AudioProcessor {
     }
 
     public void pause() {
-        paused = true;
         lock.lock();
         try {
+            // 写入与 tick()/bindAudioSources 的读取在同一把锁内，保证可见性与顺序。
+            paused = true;
             for (var source : audioSources) {
                 source.pause();
             }
@@ -118,8 +120,8 @@ public class AudioProcessor {
 
     public void play() {
         lock.lock();
-        paused = false;
         try {
+            paused = false;
             for (var source : audioSources) {
                 source.play();
             }
@@ -129,15 +131,34 @@ public class AudioProcessor {
     }
 
 
+    /**
+     * 每个声音 tick 调用一次。顺序：同步播放/暂停状态 → 上传音频帧 → {@link AudioSource#tick()}，
+     * 让声源把本 tick 的状态更新与采样上传合并为一次批次；播放时间与结束状态读取声源缓存，不阻塞。
+     */
     public void tick(long time) {
         lock.lock();
 
         try {
-            audioSourceCount = audioSources.size();
-            // 更新声源
-            for (var source : audioSources) {
-                source.tick();
+            int sourceCount = audioSources.size();
+            audioSourceCount = sourceCount;
+            var currentStream = stream;
 
+            if (sourceCount == 0) {
+                // 没有声源时仍然消费过期的音频帧，避免解码器因音频队列写满而停滞
+                ended = false;
+                playtime = -1;
+                while (currentStream != null) {
+                    var nextFrame = currentStream.poll(x -> x.getTime() < time);
+
+                    if (nextFrame == null) {
+                        break;
+                    }
+                    closeExecutor.execute(nextFrame::close);
+                }
+                return;
+            }
+
+            for (var source : audioSources) {
                 if (paused) {
                     source.pause();
                 } else {
@@ -145,26 +166,10 @@ public class AudioProcessor {
                 }
             }
 
-            if (paused) {
-                ended = false;
-                playtime = stream == null || audioSources.isEmpty() ? -1 : audioSources.getFirst().getPlaytime();
-                return;
-            }
-
-            if (stream == null || audioSources.isEmpty()) {
-                // 如果没有音频流或没有声源，仍然消费音频帧，以确保
-                while (stream != null) {
-                    var nextFrame = stream.poll(x -> x.getTime() < time);
-
-                    if (nextFrame == null) {
-                        break;
-                    }
-                    closeExecutor.execute(nextFrame::close);
-                }
-            } else {
+            if (!paused && currentStream != null) {
                 // 上传音频数据，直到任意一声源不需要音频帧
-                while (audioSources.stream().allMatch(AudioSource::getRequiredFrame)) {
-                    var frame = stream.poll();
+                while (allSourcesRequireFrame()) {
+                    var frame = currentStream.poll();
                     if (frame == null) {
                         break;
                     }
@@ -178,12 +183,26 @@ public class AudioProcessor {
                 }
             }
 
-            // 更新播放时间
-            ended = stream != null && !audioSources.isEmpty() && audioSources.getFirst().isEnded();
-            playtime = stream == null || audioSources.isEmpty() ? -1 : audioSources.getFirst().getPlaytime();
+            // 提交本 tick 的声源批次（位置/音量/播放状态 + 上面入队的采样）
+            for (var source : audioSources) {
+                source.tick();
+            }
+
+            var primary = audioSources.getFirst();
+            ended = !paused && currentStream != null && primary.isEnded();
+            playtime = currentStream == null ? -1 : primary.getPlaytime();
         } finally {
             lock.unlock();
         }
+    }
+
+    private boolean allSourcesRequireFrame() {
+        for (var source : audioSources) {
+            if (!source.getRequiredFrame()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public long getPlaytime() {
