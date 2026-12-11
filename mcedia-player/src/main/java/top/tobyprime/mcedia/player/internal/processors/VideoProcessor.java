@@ -1,69 +1,71 @@
 package top.tobyprime.mcedia.player.internal.processors;
 
 import org.jetbrains.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import top.tobyprime.mcedia.api.stream.FrameStream;
 import top.tobyprime.mcedia.api.video.MediaTexture;
 import top.tobyprime.mcedia.api.video.VideoFrame;
-import top.tobyprime.mcedia.player.runtime.McediaExecutors;
 
-import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
-
+/**
+ * Selects the video frame to present on each render tick and uploads it to the bound texture.
+ *
+ * <p>{@link #tick(long)} runs on the render thread, so the selected frame is uploaded synchronously:
+ * the texture can take its zero-copy path instead of bouncing the frame through a worker thread and a
+ * full-frame staging copy. Every polled frame is closed before {@code tick} returns.
+ */
 public class VideoProcessor {
+    private static final Logger LOGGER = LoggerFactory.getLogger(VideoProcessor.class);
     /** 呈现提前量：帧时间戳略微超前于显示时间，补偿解码/上传管线延迟，避免画面落后于音频。 */
     private static final long PRESENTATION_LEAD_US = 12_000;
-    @Nullable MediaTexture texture;
-    @Nullable
-    private FrameStream<VideoFrame> stream;
-    private final Executor closeExecutor;
-    private final AtomicBoolean uploadInFlight = new AtomicBoolean(false);
-    private final AtomicReference<VideoFrame> pendingUploadFrame = new AtomicReference<>();
+
+    private volatile @Nullable MediaTexture texture;
+    private volatile @Nullable FrameStream<VideoFrame> stream;
     private long lastClockTimeUs = Long.MIN_VALUE;
-
-    public VideoProcessor() {
-        this(McediaExecutors.ioExecutor);
-    }
-
-    VideoProcessor(Executor closeExecutor) {
-        this.closeExecutor = closeExecutor;
-    }
+    private boolean uploadFailureLogged;
 
     public void bindTexture(@Nullable MediaTexture texture) {
         this.texture = texture;
-        if (texture == null) {
-            closePendingUploadFrame();
-        }
+        this.uploadFailureLogged = false;
     }
 
     public void bindStream(@Nullable FrameStream<VideoFrame> stream) {
         this.stream = stream;
-        closePendingUploadFrame();
         lastClockTimeUs = Long.MIN_VALUE;
     }
 
+    /** Must be called on the render thread. */
     public void tick(long time) {
-        if (texture != null) {
-            texture.tick(time);
+        MediaTexture tex = texture;
+        if (tex != null) {
+            tex.tick(time);
         }
-        if (stream == null) {
+        FrameStream<VideoFrame> currentStream = stream;
+        if (currentStream == null) {
             return;
         }
 
-        VideoFrame selectedFrame = pollBestFrameForPresentation(stream, presentationTargetTime(time));
+        VideoFrame selectedFrame = pollBestFrameForPresentation(currentStream, presentationTargetTime(time));
         lastClockTimeUs = time;
         if (selectedFrame == null) {
             return;
         }
 
-        var tex = texture;
-        if (tex == null) {
-            closeExecutor.execute(selectedFrame::close);
-            return;
+        try {
+            if (tex != null) {
+                tex.upload(selectedFrame);
+            }
+        } catch (RuntimeException e) {
+            // 上传失败只丢弃这一帧，不能让异常打断渲染线程；同一纹理只记录一次完整堆栈以免刷屏。
+            if (!uploadFailureLogged) {
+                uploadFailureLogged = true;
+                LOGGER.warn("Failed to upload video frame at {}us", selectedFrame.getTime(), e);
+            } else {
+                LOGGER.debug("Failed to upload video frame at {}us: {}", selectedFrame.getTime(), e.toString());
+            }
+        } finally {
+            selectedFrame.close();
         }
-
-        replacePendingUploadFrame(selectedFrame);
-        scheduleUploadIfIdle();
     }
 
     /** 目标呈现时刻：首帧按当前时刻，之后在时钟基础上加提前量。 */
@@ -75,62 +77,15 @@ public class VideoProcessor {
     }
 
     /** 消费所有不晚于目标时刻的帧，只保留最新一帧（其余直接关闭）。 */
-    private @Nullable VideoFrame pollBestFrameForPresentation(FrameStream<VideoFrame> currentStream, long targetTime) {
+    private static @Nullable VideoFrame pollBestFrameForPresentation(FrameStream<VideoFrame> currentStream, long targetTime) {
         VideoFrame selected = null;
         VideoFrame frame;
         while ((frame = currentStream.poll(candidate -> candidate.getTime() <= targetTime)) != null) {
             if (selected != null) {
-                closeExecutor.execute(selected::close);
+                selected.close();
             }
             selected = frame;
         }
         return selected;
-    }
-
-    /** 以最新帧替换待上传帧，被替换的旧帧立即关闭，避免上传积压。 */
-    private void replacePendingUploadFrame(VideoFrame frame) {
-        VideoFrame previous = pendingUploadFrame.getAndSet(frame);
-        if (previous != null) {
-            closeExecutor.execute(previous::close);
-        }
-    }
-
-    private void closePendingUploadFrame() {
-        VideoFrame pending = pendingUploadFrame.getAndSet(null);
-        if (pending != null) {
-            closeExecutor.execute(pending::close);
-        }
-    }
-
-    /** 同一时刻至多一个上传任务；上传期间到达的新帧留作 pending，结束后再调度。 */
-    private void scheduleUploadIfIdle() {
-        if (!uploadInFlight.compareAndSet(false, true)) {
-            return;
-        }
-        VideoFrame frame = pendingUploadFrame.getAndSet(null);
-        if (frame == null) {
-            uploadInFlight.set(false);
-            if (pendingUploadFrame.get() != null) {
-                scheduleUploadIfIdle();
-            }
-            return;
-        }
-        closeExecutor.execute(() -> {
-            try {
-                var tex = texture;
-                if (tex != null) {
-                    tex.upload(frame);
-                }
-            } finally {
-                try {
-                    frame.close();
-                } finally {
-                    uploadInFlight.set(false);
-                    if (pendingUploadFrame.get() != null) {
-                        scheduleUploadIfIdle();
-                    }
-                }
-            }
-        });
     }
 }
