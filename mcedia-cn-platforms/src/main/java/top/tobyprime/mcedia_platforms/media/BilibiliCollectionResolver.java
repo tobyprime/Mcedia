@@ -1,5 +1,6 @@
 package top.tobyprime.mcedia_platforms.media;
 
+import top.tobyprime.mcedia_platforms.http.PlatformHttp;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -40,7 +41,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
     private static final int MAX_FAVORITES_ITEMS = 100;
     private static final int MAX_VIDEO_ITEMS = 200;
 
-    private final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.ALWAYS).build();
+    private final HttpClient http = PlatformHttp.followRedirects();
 
     @Override
     public Optional<MediaCollection> tryResolveCollection(String target) {
@@ -86,7 +87,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
     /** 通过 season_id 或 ep_id 查询番剧，返回整季专辑。ep 链接用 ep_id 反查同样返回完整季度。 */
     private MediaCollection resolveBangumi(String idKey, String idValue) throws Exception {
         var api = "https://api.bilibili.com/pgc/view/web/season?" + idKey + "=" + idValue;
-        var requestBuilder = HttpRequest.newBuilder()
+        var requestBuilder = PlatformHttp.request()
                 .uri(URI.create(api))
                 .header("User-Agent", UA)
                 .header("Referer", "https://www.bilibili.com/");
@@ -134,7 +135,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
             params.put("platform", "web");
             BilibiliWbiSign.sign(params);
             var api = "https://api.bilibili.com/x/v3/fav/resource/list?" + toQueryString(params);
-            var requestBuilder = HttpRequest.newBuilder()
+            var requestBuilder = PlatformHttp.request()
                     .uri(URI.create(api))
                     .header("User-Agent", UA)
                     .header("Referer", "https://www.bilibili.com/");
@@ -185,7 +186,7 @@ public final class BilibiliCollectionResolver implements MediaCollectionResolver
     /** 根据视频 BV 查询所属合集(ugc_season)或多分P,均不存在则 empty。 */
     private Optional<MediaCollection> resolveVideoCollection(String bvid) throws Exception {
         var api = "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid;
-        var requestBuilder = HttpRequest.newBuilder()
+        var requestBuilder = PlatformHttp.request()
                 .uri(URI.create(api))
                 .header("User-Agent", UA)
                 .header("Referer", "https://www.bilibili.com/");

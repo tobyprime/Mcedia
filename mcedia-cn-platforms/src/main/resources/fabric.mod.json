@@ -12,9 +12,6 @@
     "main": ["top.tobyprime.mcedia_platforms.McediaPlatforms"],
     "client": ["top.tobyprime.mcedia_platforms.client.McediaPlatformsClient"]
   },
-  "mixins": [
-    "mcedia_platforms.mixins.json"
-  ],
   "depends": {
     "mcedia_core": "*",
     "mcedia_core_runtime": "*",

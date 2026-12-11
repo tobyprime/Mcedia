@@ -31,9 +31,21 @@ public final class NeteaseCookie {
 
     /** 是否已持有网易云登录态 cookie（含 MUSIC_U）。 */
     public static boolean isLoggedIn() {
-        return COOKIES != null
-                && COOKIES.contains(MUSIC_U + "=")
-                && !COOKIES.endsWith(MUSIC_U + "=");
+        return hasLoginCookie(COOKIES);
+    }
+
+    /** 给定 cookie 文本是否包含非空 MUSIC_U。 */
+    public static boolean hasLoginCookie(@Nullable String cookies) {
+        if (cookies == null || cookies.isBlank()) {
+            return false;
+        }
+        for (var token : cookies.split(";")) {
+            var part = token.trim();
+            if (part.startsWith(MUSIC_U + "=") && part.length() > MUSIC_U.length() + 1) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 提取 weapi 请求所需的 csrf_token（cookie 中 __csrf 字段），缺失时返回空串。 */

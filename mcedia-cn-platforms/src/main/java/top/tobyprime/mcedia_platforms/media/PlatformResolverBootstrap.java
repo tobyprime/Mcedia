@@ -1,5 +1,6 @@
 package top.tobyprime.mcedia_platforms.media;
 
+import top.tobyprime.mcedia_platforms.http.PlatformHttp;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -10,7 +11,6 @@ import top.tobyprime.mcedia.api.media.MediaInfo;
 import top.tobyprime.mcedia.api.media.MediaPlayInfo;
 import top.tobyprime.mcedia.api.resolver.MediaResolverSettings;
 import top.tobyprime.mcedia.api.resolver.MediaResolvers;
-import top.tobyprime.mcedia_platforms.auth.BilibiliAccountStatus;
 import top.tobyprime.mcedia_platforms.auth.BilibiliAuthManager;
 import top.tobyprime.mcedia_platforms.auth.BilibiliCookie;
 import top.tobyprime.mcedia_platforms.auth.BilibiliWbiSign;
@@ -37,7 +37,7 @@ import java.util.regex.Pattern;
 public final class PlatformResolverBootstrap {
     private static final Logger LOGGER = LoggerFactory.getLogger(PlatformResolverBootstrap.class);
     private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
-    private static final HttpClient HTTP = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.ALWAYS).build();
+    private static final HttpClient HTTP = PlatformHttp.followRedirects();
     interface BilibiliHttpTransport {
         HttpResponse<String> send(HttpRequest request) throws Exception;
     }
@@ -52,7 +52,6 @@ public final class PlatformResolverBootstrap {
     // Bilibili 播放清晰度 qn 值
     private static final int BILIBILI_QN_720P = 64;
     private static final int BILIBILI_QN_1080P = 80;
-    private static final int BILIBILI_QN_1080P_HIGH = 112;
     private static final int BILIBILI_QN_1080P_60 = 116;
     private static final int BILIBILI_QN_4K = 120;
     private static final int BILIBILI_QN_8K = 127;
@@ -60,6 +59,13 @@ public final class PlatformResolverBootstrap {
     private static final Pattern SONG_ID_URL_PATTERN = Pattern.compile("(?:song|music)(?:\\?id=|/)(\\d+)");
     private static final Pattern SONG_ID_HASH_PATTERN = Pattern.compile("(?:#/)?song\\?id=(\\d+)");
     private static final Pattern PURE_DIGIT_PATTERN = Pattern.compile("\\d+");
+    private static final Pattern LIVE_ROOM_IN_INPUT_PATTERN = Pattern.compile("live\\.bilibili\\.com/(\\d+)");
+    private static final Pattern P_NUMBER_PATTERN = Pattern.compile("[?&]p=(\\d+)");
+    private static final Pattern BANGUMI_URL_PATTERN = Pattern.compile("(?:https?://)?(?:[\\w-]+\\.)?bilibili\\.com/bangumi/play/(?:ep|ss)\\d+([?/].*)?");
+    private static final Pattern BANGUMI_EP_PATTERN = Pattern.compile("/ep(\\d+)");
+    private static final Pattern BANGUMI_SS_PATTERN = Pattern.compile("/ss(\\d+)");
+    private static final Pattern BVID_PATTERN = Pattern.compile("(BV[a-zA-Z0-9]+)");
+    private static final Pattern DOUYIN_ROUTER_DATA_PATTERN = Pattern.compile("window\\._ROUTER_DATA\\s*=\\s*(\\{.*?})</script>", Pattern.DOTALL);
 
     private PlatformResolverBootstrap() {
     }
@@ -125,7 +131,7 @@ public final class PlatformResolverBootstrap {
 
         var page = parsePNumberFromUrl(sourceUrl);
         var viewApi = "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid;
-        var viewRequestBuilder = HttpRequest.newBuilder()
+        var viewRequestBuilder = PlatformHttp.request()
                 .uri(URI.create(viewApi))
                 .header("User-Agent", BILIBILI_UA)
                 .header("Referer", "https://www.bilibili.com/");
@@ -155,7 +161,7 @@ public final class PlatformResolverBootstrap {
         }
 
         var headers = createBilibiliMediaHeaders();
-        var resolved = resolveBilibiliPlayInfoWithFallback(
+        var resolved = resolveBilibiliPlayInfo(
                 "https://api.bilibili.com/x/player/playurl",
                 Map.of(
                         "bvid", bvid,
@@ -195,7 +201,7 @@ public final class PlatformResolverBootstrap {
         var viewApi = episodeId != null
                 ? "https://api.bilibili.com/pgc/view/web/season?ep_id=" + episodeId
                 : "https://api.bilibili.com/pgc/view/web/season?season_id=" + seasonId;
-        var viewRequestBuilder = HttpRequest.newBuilder()
+        var viewRequestBuilder = PlatformHttp.request()
                 .uri(URI.create(viewApi))
                 .header("User-Agent", BILIBILI_UA)
                 .header("Referer", "https://www.bilibili.com/");
@@ -209,7 +215,7 @@ public final class PlatformResolverBootstrap {
         var result = viewJson.getAsJsonObject("result");
         var selection = selectBangumiEpisode(result, sourceUrl, episodeId);
         var headers = createBilibiliMediaHeaders();
-        var resolved = resolveBilibiliPlayInfoWithFallback(
+        var resolved = resolveBilibiliPlayInfo(
                 "https://api.bilibili.com/pgc/player/web/playurl",
                 Map.of(
                         "ep_id", selection.episodeId(),
@@ -252,7 +258,7 @@ public final class PlatformResolverBootstrap {
         var streamUrl = getLiveStreamUrl(realRoomId, cookie);
 
         var roomInfoUrl = "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=" + realRoomId;
-        var infoResponse = HTTP.send(HttpRequest.newBuilder()
+        var infoResponse = HTTP.send(PlatformHttp.request()
                 .uri(URI.create(roomInfoUrl))
                 .header("User-Agent", BILIBILI_UA)
                 .build(), HttpResponse.BodyHandlers.ofString());
@@ -285,7 +291,7 @@ public final class PlatformResolverBootstrap {
         if (input == null || input.isBlank()) {
             throw new IllegalArgumentException("input 不能为空");
         }
-        var liveMatcher = Pattern.compile("live\\.bilibili\\.com/(\\d+)").matcher(input);
+        var liveMatcher = LIVE_ROOM_IN_INPUT_PATTERN.matcher(input);
         if (liveMatcher.find()) {
             return liveMatcher.group(1);
         }
@@ -294,7 +300,7 @@ public final class PlatformResolverBootstrap {
 
     private static String getRealRoomId(String roomId) throws Exception {
         var url = "https://api.live.bilibili.com/room/v1/Room/room_init?id=" + roomId;
-        var response = HTTP.send(HttpRequest.newBuilder()
+        var response = HTTP.send(PlatformHttp.request()
                 .uri(URI.create(url))
                 .header("User-Agent", BILIBILI_UA)
                 .build(), HttpResponse.BodyHandlers.ofString());
@@ -354,7 +360,7 @@ public final class PlatformResolverBootstrap {
 
     private static String doV2LiveRequest(Map<String, String> params, String cookie) throws Exception {
         var query = toQueryString(params);
-        var requestBuilder = HttpRequest.newBuilder()
+        var requestBuilder = PlatformHttp.request()
                 .uri(URI.create("https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?" + query))
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                 .header("Referer", "https://live.bilibili.com/");
@@ -452,7 +458,7 @@ public final class PlatformResolverBootstrap {
         // c needs to be a JSON string containing the array, not a raw array
         var detailData = "{\"c\":\"[{\\\"id\\\":" + songId + "}]\",\"csrf_token\":\"\"}";
         var detailBody = NeteaseCrypto.encrypt(detailData);
-        var detailRequestBuilder = HttpRequest.newBuilder()
+        var detailRequestBuilder = PlatformHttp.request()
                 .uri(URI.create("https://music.163.com/weapi/v3/song/detail"))
                 .header("User-Agent", NETEASE_UA)
                 .header("Content-Type", "application/x-www-form-urlencoded")
@@ -490,7 +496,7 @@ public final class PlatformResolverBootstrap {
             // ids must be a JSON array; v1 endpoint 以 level 决定音质，csrf_token 取自 cookie
             var playData = "{\"ids\":[" + songId + "],\"level\":\"" + level + "\",\"encodeType\":\"" + encodeType + "\",\"csrf_token\":\"" + csrfToken + "\"}";
             var playBody = NeteaseCrypto.encrypt(playData);
-            var playRequestBuilder = HttpRequest.newBuilder()
+            var playRequestBuilder = PlatformHttp.request()
                     .uri(URI.create("https://music.163.com/weapi/song/enhance/player/url/v1"))
                     .header("User-Agent", NETEASE_UA)
                     .header("Content-Type", "application/x-www-form-urlencoded")
@@ -615,7 +621,7 @@ public final class PlatformResolverBootstrap {
             throw new IllegalArgumentException("未找到抖音分享链接");
         }
 
-        var firstResponse = HTTP.send(HttpRequest.newBuilder()
+        var firstResponse = HTTP.send(PlatformHttp.request()
                 .uri(URI.create(shareUrl))
                 .header("User-Agent", DOUYIN_UA)
                 .build(), HttpResponse.BodyHandlers.discarding());
@@ -626,31 +632,59 @@ public final class PlatformResolverBootstrap {
         }
 
         var videoPageUrl = "https://www.iesdouyin.com/share/video/" + videoId;
-        var videoPageResponse = HTTP.send(HttpRequest.newBuilder()
+        var videoPageResponse = HTTP.send(PlatformHttp.request()
                 .uri(URI.create(videoPageUrl))
                 .header("User-Agent", DOUYIN_UA)
                 .build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if (videoPageResponse.statusCode() / 100 != 2) {
-            throw new IllegalStateException("请求抖音详情页失败");
+            throw new IllegalStateException("抖音详情页请求失败：HTTP " + videoPageResponse.statusCode());
         }
 
         var routerDataJson = extractDouyinRouterData(videoPageResponse.body());
         if (routerDataJson == null) {
-            throw new IllegalStateException("无法提取抖音页面数据");
+            throw new IllegalStateException("抖音页面未包含视频数据（可能触发风控验证页），请稍后重试");
         }
+        return parseDouyinRouterData(routerDataJson);
+    }
 
-        var root = parseObject(routerDataJson);
-        var loaderData = root.getAsJsonObject("loaderData");
-        var videoPage = loaderData.getAsJsonObject("video_(id)/page");
-        var videoInfoRes = videoPage.getAsJsonObject("videoInfoRes");
-        var item = videoInfoRes.getAsJsonArray("item_list").get(0).getAsJsonObject();
-        var video = item.getAsJsonObject("video");
-        var playAddr = video.getAsJsonObject("play_addr");
-        var url = normalizeDouyinPlayUrl(playAddr.getAsJsonArray("url_list").get(0).getAsString());
+    /** 解析抖音分享页 _ROUTER_DATA；任何字段缺失（风控/下架/结构变化）都以「抖音」开头的清晰异常终止，而非 NPE。 */
+    private static PlatformMedia parseDouyinRouterData(String routerDataJson) {
+        JsonObject root;
+        try {
+            var element = JsonParser.parseString(routerDataJson);
+            root = element != null && element.isJsonObject() ? element.getAsJsonObject() : null;
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("抖音页面数据不是有效 JSON（可能触发风控验证页），请稍后重试", e);
+        }
+        if (root == null) {
+            throw new IllegalStateException("抖音页面数据为空（可能触发风控验证页），请稍后重试");
+        }
+        var loaderData = optObject(root, "loaderData");
+        if (loaderData == null) {
+            throw new IllegalStateException("抖音页面缺少 loaderData，可能触发风控或页面结构已变化，请稍后重试");
+        }
+        var videoInfoRes = findDouyinVideoInfoRes(loaderData);
+        if (videoInfoRes == null) {
+            throw new IllegalStateException("抖音页面缺少视频信息，可能触发风控或页面结构已变化，请稍后重试");
+        }
+        var item = firstJsonObject(optArray(videoInfoRes, "item_list"));
+        if (item == null) {
+            throw new IllegalStateException(douyinUnavailableMessage(videoInfoRes));
+        }
+        var video = optObject(item, "video");
+        var playAddr = video == null ? null : optObject(video, "play_addr");
+        var rawUrl = firstNonBlankString(playAddr == null ? null : optArray(playAddr, "url_list"));
+        if (rawUrl == null) {
+            throw new IllegalStateException("抖音未返回播放地址（可能是图文作品、视频已删除/私密或触发风控）");
+        }
+        var url = normalizeDouyinPlayUrl(rawUrl);
 
+        var desc = optString(item, "desc", null);
+        var author = optObject(item, "author");
+        var nickname = author == null ? null : optString(author, "nickname", null);
         var info = new MediaInfo(
-                item.get("desc").getAsString(),
-                item.getAsJsonObject("author").get("nickname").getAsString(),
+                desc == null || desc.isBlank() ? "抖音视频" : desc,
+                nickname == null || nickname.isBlank() ? "抖音" : nickname,
                 null,
                 "douyin"
         );
@@ -663,6 +697,63 @@ public final class PlatformResolverBootstrap {
         return new PlatformMedia(new MediaPlayInfo(url, null, headers, null), info);
     }
 
+    private static JsonObject findDouyinVideoInfoRes(JsonObject loaderData) {
+        var page = optObject(loaderData, "video_(id)/page");
+        var direct = page == null ? null : optObject(page, "videoInfoRes");
+        if (direct != null) {
+            return direct;
+        }
+        for (var entry : loaderData.entrySet()) {
+            if (entry.getValue() != null && entry.getValue().isJsonObject()) {
+                var candidate = optObject(entry.getValue().getAsJsonObject(), "videoInfoRes");
+                if (candidate != null) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String douyinUnavailableMessage(JsonObject videoInfoRes) {
+        String reason = null;
+        var filter = firstJsonObject(optArray(videoInfoRes, "filter_list"));
+        if (filter != null) {
+            reason = optString(filter, "detail_msg", null);
+            if (reason == null || reason.isBlank()) {
+                reason = optString(filter, "filter_reason", null);
+            }
+        }
+        if ((reason == null || reason.isBlank()) && optInt(videoInfoRes, "status_code", 0) != 0) {
+            reason = optString(videoInfoRes, "status_msg", "status_code=" + optInt(videoInfoRes, "status_code", 0));
+        }
+        var base = "抖音未返回视频数据（可能触发风控、视频已删除或不可见），请稍后重试";
+        return reason == null || reason.isBlank() ? base : base + "：" + reason;
+    }
+
+    private static JsonObject firstJsonObject(JsonArray array) {
+        if (array == null) {
+            return null;
+        }
+        for (var element : array) {
+            if (element != null && element.isJsonObject()) {
+                return element.getAsJsonObject();
+            }
+        }
+        return null;
+    }
+
+    private static String firstNonBlankString(JsonArray array) {
+        if (array == null) {
+            return null;
+        }
+        for (var element : array) {
+            if (isPresent(element) && element.isJsonPrimitive() && !element.getAsString().isBlank()) {
+                return element.getAsString();
+            }
+        }
+        return null;
+    }
+
     private static Map<String, String> createBilibiliMediaHeaders() {
         var headers = new HashMap<String, String>();
         headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
@@ -672,85 +763,69 @@ public final class PlatformResolverBootstrap {
     }
 
     /**
-     * 按清晰度阶梯依次请求播放地址：先尝试高清晰度（含登录后可用的会员档），
-     * 当前档不可用或未返回该档时降级到下一档。
+     * 默认只发一次 playurl 请求：以分辨率上限对应的最高 qn 请求 DASH，B 站会在同一响应里返回
+     * 当前账号可用的全部视频轨道（并在 accept_quality 中列出可用清晰度），随后在本地选出
+     * 满足上限的最高轨道，不再按 qn 阶梯逐档重试。
      * <p>
      * 每次请求都携带 buvid 设备指纹（见 {@link BilibiliCookie#combinedCookie()}）。
      * 命中 B 站 412 风控时先刷新 buvid 指纹重试一次，仍被拦截则回退到 WBI 签名端点；
      * 两者都被拦截才视为风控，直接以清晰的中文错误终止。
      */
-    private static BilibiliResolvedPlayInfo resolveBilibiliPlayInfoWithFallback(String playApiBase, Map<String, String> baseParams, String payloadPath, Map<String, String> headers, boolean rejectRestrictedPlayback) throws Exception {
+    private static BilibiliResolvedPlayInfo resolveBilibiliPlayInfo(String playApiBase, Map<String, String> baseParams, String payloadPath, Map<String, String> headers, boolean rejectRestrictedPlayback) throws Exception {
         int maxHeight = MediaResolverSettings.getResolutionLimit();
-        int[] candidates = bilibiliQnCandidates(maxHeight);
-        String lastMessage = null;
-        boolean buvidRefreshed = false;
-        for (int attempt = 0; attempt < candidates.length; attempt++) {
-            int qn = candidates[attempt];
-            var params = bilibiliPlayUrlParams(baseParams, qn);
-            String playUrl = qn >= BILIBILI_QN_4K
-                    ? wbiPlayApi(playApiBase, params)
-                    : playApiBase + "?" + buildQueryString(params);
-            HttpResponse<String> playResponse = sendPlayUrlRequest(playUrl);
-            if (isBilibiliRiskControl(playResponse)) {
-                if (!buvidRefreshed && BilibiliCookie.refreshBuvid()) {
-                    buvidRefreshed = true;
-                    LOGGER.info("Bilibili playurl qn={} risk controlled, refreshed buvid and retrying", qn);
-                    attempt--;
-                    continue;
-                }
-                var wbiResponse = sendPlayUrlRequest(wbiPlayApi(playApiBase, params));
-                if (isBilibiliRiskControl(wbiResponse)) {
-                    throw new IllegalStateException("B站风控拦截(412)：请求过于频繁，请稍后重试，或在本机登录B站账号");
-                }
-                LOGGER.info("Bilibili playurl qn={} risk controlled on plain endpoint, using WBI endpoint", qn);
-                playResponse = wbiResponse;
-            }
-            if (playResponse.statusCode() != HttpURLConnection.HTTP_OK) {
-                lastMessage = "HTTP " + playResponse.statusCode() + " 获取播放地址失败";
-                LOGGER.info("Bilibili playurl HTTP {} for qn={}", playResponse.statusCode(), qn);
-                continue;
-            }
-            var playJson = parseObject(playResponse.body());
-            if (optInt(playJson, "code", -1) != 0) {
-                lastMessage = optString(playJson, "message", "qn=" + qn + " 获取播放地址失败");
-                LOGGER.info("Bilibili playurl qn={} unavailable: {}", qn, lastMessage);
-                continue;
-            }
-            var payload = optObjectPath(playJson, payloadPath);
-            if (payload == null) {
-                lastMessage = "qn=" + qn + " 响应缺少 " + payloadPath;
-                LOGGER.info("Bilibili playurl qn={} response missing payload '{}'", qn, payloadPath);
-                continue;
-            }
-            if (rejectRestrictedPlayback) {
-                var restriction = bilibiliPlaybackRestriction(payload);
-                if (restriction != null) {
-                    throw new IllegalStateException(restriction);
-                }
-            }
-            var resolved = extractBilibiliPlayInfo(payload, headers, cookieOf(playResponse), maxHeight, qn);
-            if (resolved == null) {
-                lastMessage = "qn=" + qn + " 未找到可播放流";
-                LOGGER.info("Bilibili playurl qn={} returned no playable stream", qn);
-                continue;
-            }
-            resolved.diagnostics().put("bilibili.qn_attempt", String.valueOf(attempt + 1));
-            resolved.diagnostics().put("bilibili.qn_candidates", joinQnCandidates(candidates));
-            if (isBilibiliQnSatisfied(qn, resolved, attempt == candidates.length - 1)) {
-                LOGGER.info("Selected Bilibili qn request={} selected={} {}x{} fps={} bandwidth={} codecid={}",
-                        qn,
-                        resolved.diagnostics().getOrDefault("bilibili.selected_qn", "unknown"),
-                        resolved.diagnostics().getOrDefault("bilibili.selected_width", "unknown"),
-                        resolved.diagnostics().getOrDefault("bilibili.selected_height", "unknown"),
-                        resolved.diagnostics().getOrDefault("bilibili.selected_fps", "unknown"),
-                        resolved.diagnostics().getOrDefault("bilibili.selected_bandwidth", "unknown"),
-                        resolved.diagnostics().getOrDefault("bilibili.selected_codecid", "unknown"));
-                return resolved;
-            }
-            lastMessage = "qn=" + qn + " 只返回 qn=" + resolved.diagnostics().getOrDefault("bilibili.selected_qn", "unknown");
-            LOGGER.info("Bilibili playurl requested qn={} but selected {}, trying fallback", qn, resolved.diagnostics().getOrDefault("bilibili.selected_qn", "unknown"));
+        int qn = bilibiliRequestQn(maxHeight);
+        var params = bilibiliPlayUrlParams(baseParams, qn);
+        boolean signed = qn >= BILIBILI_QN_4K;
+        String playUrl = signed
+                ? wbiPlayApi(playApiBase, params)
+                : playApiBase + "?" + buildQueryString(params);
+        int requestCount = 1;
+        HttpResponse<String> playResponse = sendPlayUrlRequest(playUrl);
+        if (isBilibiliRiskControl(playResponse) && BilibiliCookie.refreshBuvid()) {
+            LOGGER.info("Bilibili playurl qn={} risk controlled, refreshed buvid and retrying", qn);
+            requestCount++;
+            playResponse = sendPlayUrlRequest(playUrl);
         }
-        throw new IllegalStateException(lastMessage == null ? "未找到可播放流" : "未找到可播放流：" + lastMessage);
+        if (isBilibiliRiskControl(playResponse) && !signed) {
+            LOGGER.info("Bilibili playurl qn={} risk controlled on plain endpoint, retrying WBI endpoint", qn);
+            requestCount++;
+            playResponse = sendPlayUrlRequest(wbiPlayApi(playApiBase, params));
+        }
+        if (isBilibiliRiskControl(playResponse)) {
+            throw new IllegalStateException("B站风控拦截(412)：请求过于频繁，请稍后重试，或在本机登录B站账号");
+        }
+        if (playResponse.statusCode() != HttpURLConnection.HTTP_OK) {
+            throw new IllegalStateException("获取播放地址失败：HTTP " + playResponse.statusCode());
+        }
+        var playJson = parseObject(playResponse.body());
+        if (optInt(playJson, "code", -1) != 0) {
+            throw new IllegalStateException("获取播放地址失败：" + optString(playJson, "message", "code=" + optInt(playJson, "code", -1)));
+        }
+        var payload = optObjectPath(playJson, payloadPath);
+        if (payload == null) {
+            throw new IllegalStateException("获取播放地址失败：响应缺少 " + payloadPath);
+        }
+        if (rejectRestrictedPlayback) {
+            var restriction = bilibiliPlaybackRestriction(payload);
+            if (restriction != null) {
+                throw new IllegalStateException(restriction);
+            }
+        }
+        var resolved = extractBilibiliPlayInfo(payload, headers, cookieOf(playResponse), maxHeight, qn);
+        if (resolved == null) {
+            throw new IllegalStateException("未找到可播放流");
+        }
+        resolved.diagnostics().put("bilibili.playurl_requests", String.valueOf(requestCount));
+        LOGGER.info("Selected Bilibili qn request={} selected={} {}x{} fps={} bandwidth={} codecid={} accept={}",
+                qn,
+                resolved.diagnostics().getOrDefault("bilibili.selected_qn", "unknown"),
+                resolved.diagnostics().getOrDefault("bilibili.selected_width", "unknown"),
+                resolved.diagnostics().getOrDefault("bilibili.selected_height", "unknown"),
+                resolved.diagnostics().getOrDefault("bilibili.selected_fps", "unknown"),
+                resolved.diagnostics().getOrDefault("bilibili.selected_bandwidth", "unknown"),
+                resolved.diagnostics().getOrDefault("bilibili.selected_codecid", "unknown"),
+                resolved.diagnostics().getOrDefault("bilibili.accept_quality", "unknown"));
+        return resolved;
     }
 
     /** 依据 qn 构建 playurl 请求参数（base 参数 + 清晰度相关参数）。 */
@@ -784,7 +859,7 @@ public final class PlatformResolverBootstrap {
 
     /** 发送 B 站 API 请求，携带 buvid 指纹（有登录 Cookie 时一并携带）。 */
     private static HttpResponse<String> sendPlayUrlRequest(String url) throws Exception {
-        var requestBuilder = HttpRequest.newBuilder()
+        var requestBuilder = PlatformHttp.request()
                 .uri(URI.create(url))
                 .header("User-Agent", BILIBILI_UA)
                 .header("Referer", "https://www.bilibili.com/");
@@ -824,35 +899,21 @@ public final class PlatformResolverBootstrap {
         return base + "?" + buildQueryString(signed);
     }
 
-    /** 依据分辨率上限与登录状态构建清晰度尝试阶梯；登录（有 cookie/VIP）时加入会员专属高码率档。 */
-    private static int[] bilibiliQnCandidates(int maxHeight) {
-        var status = BilibiliAuthManager.getInstance().getAccountStatus();
-        boolean vipLoggedIn = status != null && status.isLoggedIn && status.isVip;
-        var cookie = BilibiliCookie.getCookie();
-        boolean hasCookie = cookie != null && !cookie.isBlank();
-        boolean canTryAuthenticatedHighBitrate = vipLoggedIn || hasCookie;
-
-        if (maxHeight <= 0) {
-            return canTryAuthenticatedHighBitrate
-                    ? new int[]{BILIBILI_QN_8K, BILIBILI_QN_4K, BILIBILI_QN_1080P_HIGH, BILIBILI_QN_1080P_60, BILIBILI_QN_1080P, BILIBILI_QN_720P}
-                    : new int[]{BILIBILI_QN_8K, BILIBILI_QN_4K, BILIBILI_QN_1080P_60, BILIBILI_QN_1080P, BILIBILI_QN_720P};
+    /**
+     * 依据分辨率上限选择 playurl 请求的 qn 上限。DASH 响应会返回账号可用的全部轨道，
+     * 这里的 qn 只用于告诉服务端「最高要到哪一档」，实际轨道在本地按上限挑选。
+     */
+    static int bilibiliRequestQn(int maxHeight) {
+        if (maxHeight <= 0 || maxHeight > 2160) {
+            return BILIBILI_QN_8K;
         }
         if (maxHeight <= 720) {
-            return new int[]{BILIBILI_QN_720P};
+            return BILIBILI_QN_720P;
         }
         if (maxHeight <= 1080) {
-            return canTryAuthenticatedHighBitrate
-                    ? new int[]{BILIBILI_QN_1080P_HIGH, BILIBILI_QN_1080P_60, BILIBILI_QN_1080P, BILIBILI_QN_720P}
-                    : new int[]{BILIBILI_QN_1080P_60, BILIBILI_QN_1080P, BILIBILI_QN_720P};
+            return BILIBILI_QN_1080P_60;
         }
-        if (maxHeight <= 2160) {
-            return canTryAuthenticatedHighBitrate
-                    ? new int[]{BILIBILI_QN_4K, BILIBILI_QN_1080P_HIGH, BILIBILI_QN_1080P_60, BILIBILI_QN_1080P, BILIBILI_QN_720P}
-                    : new int[]{BILIBILI_QN_4K, BILIBILI_QN_1080P_60, BILIBILI_QN_1080P, BILIBILI_QN_720P};
-        }
-        return canTryAuthenticatedHighBitrate
-                ? new int[]{BILIBILI_QN_8K, BILIBILI_QN_4K, BILIBILI_QN_1080P_HIGH, BILIBILI_QN_1080P_60, BILIBILI_QN_1080P, BILIBILI_QN_720P}
-                : new int[]{BILIBILI_QN_8K, BILIBILI_QN_4K, BILIBILI_QN_1080P_60, BILIBILI_QN_1080P, BILIBILI_QN_720P};
+        return BILIBILI_QN_4K;
     }
 
     /** 返回非 null 表示该视频被限制播放（DRM/预览），应直接失败而非降级。 */
@@ -881,24 +942,13 @@ public final class PlatformResolverBootstrap {
         return "B 站仅返回试看流，请确认本机大会员有效且该内容在当前地区可观看";
     }
 
-    private static boolean isBilibiliQnSatisfied(int requestedQn, BilibiliResolvedPlayInfo resolved, boolean lastCandidate) {
-        if (lastCandidate) {
-            return true;
-        }
-        int selectedQn = parseInt(resolved.diagnostics().get("bilibili.selected_qn"), -1);
-        if (selectedQn <= 0) {
-            return requestedQn <= BILIBILI_QN_720P;
-        }
-        return selectedQn == requestedQn;
-    }
-
     private static BilibiliResolvedPlayInfo extractBilibiliPlayInfo(JsonObject data, Map<String, String> headers, String cookie, int maxHeight, int requestedQn) {
         if (data != null && data.has("dash")) {
             var dash = data.getAsJsonObject("dash");
             var video = optArray(dash, "video");
             var audio = optArray(dash, "audio");
             if (video != null && !video.isEmpty()) {
-                var bestVideo = selectBestVideoTrack(video, maxHeight);
+                var bestVideo = selectBestVideoTrack(filterByAcceptQuality(video, optArray(data, "accept_quality")), maxHeight);
                 var videoUrl = bestVideo.get("baseUrl").getAsString();
                 var diagnostics = new HashMap<String, String>();
                 fillBilibiliTrackDiagnostics(diagnostics, data, bestVideo, requestedQn);
@@ -944,6 +994,30 @@ public final class PlatformResolverBootstrap {
         if (acceptQuality != null && !acceptQuality.isEmpty()) {
             diagnostics.put("bilibili.accept_quality", joinJsonArrayValues(acceptQuality));
         }
+    }
+
+    /**
+     * 仅保留 id 出现在 accept_quality 中的 DASH 视频轨道；accept_quality 缺失或与轨道无交集时原样返回，
+     * 避免服务端异常字段导致无轨可选。
+     */
+    private static JsonArray filterByAcceptQuality(JsonArray video, JsonArray acceptQuality) {
+        if (acceptQuality == null || acceptQuality.isEmpty()) {
+            return video;
+        }
+        var accepted = new java.util.HashSet<String>();
+        for (var value : acceptQuality) {
+            if (isPresent(value) && value.isJsonPrimitive()) {
+                accepted.add(value.getAsString());
+            }
+        }
+        var filtered = new JsonArray();
+        for (var element : video) {
+            if (element != null && element.isJsonObject()
+                    && accepted.contains(optString(element.getAsJsonObject(), "id", ""))) {
+                filtered.add(element);
+            }
+        }
+        return filtered.isEmpty() ? video : filtered;
     }
 
     private static JsonObject selectBestVideoTrack(JsonArray video, int maxHeight) {
@@ -1084,7 +1158,7 @@ public final class PlatformResolverBootstrap {
             return normalizedUrl;
         }
 
-        var redirected = HTTP.send(HttpRequest.newBuilder()
+        var redirected = HTTP.send(PlatformHttp.request()
                 .uri(URI.create(normalizedUrl))
                 .header("User-Agent", BILIBILI_UA)
                 .header("Referer", "https://www.bilibili.com/")
@@ -1115,7 +1189,7 @@ public final class PlatformResolverBootstrap {
     }
 
     private static int parsePNumberFromUrl(String url) {
-        var matcher = Pattern.compile("[?&]p=(\\d+)").matcher(url);
+        var matcher = P_NUMBER_PATTERN.matcher(url);
         if (matcher.find()) {
             return Integer.parseInt(matcher.group(1));
         }
@@ -1123,18 +1197,17 @@ public final class PlatformResolverBootstrap {
     }
 
     private static boolean isBilibiliBangumiUrl(String url) {
-        return Pattern.compile("(?:https?://)?(?:[\\w-]+\\.)?bilibili\\.com/bangumi/play/(?:ep|ss)\\d+([?/].*)?")
-                .matcher(url)
+        return BANGUMI_URL_PATTERN.matcher(url)
                 .matches();
     }
 
     private static String parseBangumiEpIdFromUrl(String url) {
-        var matcher = Pattern.compile("/ep(\\d+)").matcher(url);
+        var matcher = BANGUMI_EP_PATTERN.matcher(url);
         return matcher.find() ? matcher.group(1) : null;
     }
 
     private static String parseBangumiSeasonIdFromUrl(String url) {
-        var matcher = Pattern.compile("/ss(\\d+)").matcher(url);
+        var matcher = BANGUMI_SS_PATTERN.matcher(url);
         return matcher.find() ? matcher.group(1) : null;
     }
 
@@ -1183,7 +1256,7 @@ public final class PlatformResolverBootstrap {
     }
 
     private static String parseBvidFromUrl(String url) {
-        var matcher = Pattern.compile("(BV[a-zA-Z0-9]+)").matcher(url);
+        var matcher = BVID_PATTERN.matcher(url);
         return matcher.find() ? matcher.group(1) : null;
     }
 
@@ -1236,7 +1309,7 @@ public final class PlatformResolverBootstrap {
     }
 
     private static String extractDouyinRouterData(String html) {
-        var matcher = Pattern.compile("window\\._ROUTER_DATA\\s*=\\s*(\\{.*?})</script>", Pattern.DOTALL).matcher(html);
+        var matcher = DOUYIN_ROUTER_DATA_PATTERN.matcher(html);
         return matcher.find() ? matcher.group(1).trim() : null;
     }
 
@@ -1290,28 +1363,6 @@ public final class PlatformResolverBootstrap {
 
     private static boolean isPresent(JsonElement element) {
         return element != null && !element.isJsonNull();
-    }
-
-    private static int parseInt(String value, int defaultValue) {
-        if (value == null || value.isBlank()) {
-            return defaultValue;
-        }
-        try {
-            return Integer.parseInt(value.trim());
-        } catch (NumberFormatException ignored) {
-            return defaultValue;
-        }
-    }
-
-    private static String joinQnCandidates(int[] candidates) {
-        var builder = new StringBuilder();
-        for (int i = 0; i < candidates.length; i++) {
-            if (i > 0) {
-                builder.append("->");
-            }
-            builder.append(candidates[i]);
-        }
-        return builder.toString();
     }
 
     private static String joinJsonArrayValues(JsonArray values) {
