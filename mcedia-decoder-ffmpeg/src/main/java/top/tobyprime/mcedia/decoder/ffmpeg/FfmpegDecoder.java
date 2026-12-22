@@ -20,7 +20,11 @@ import top.tobyprime.mcedia.decoder.ffmpeg.frame.FfmpegVideoFrame;
 import top.tobyprime.mcedia.decoder.ffmpeg.internal.FfmpegProcessImageFlags;
 import top.tobyprime.mcedia.decoder.ffmpeg.internal.FfmpegSwsColorSpaceConfigurer;
 
+import java.io.Closeable;
+import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -36,13 +40,29 @@ public class FfmpegDecoder implements Decoder {
     private final ReentrantReadWriteLock audioGrabberLock = new ReentrantReadWriteLock();
     private final MediaPlayInfo mediaDisc;
     private final DecoderConfiguration config;
+    /** close() 等待全部解码线程退出的总时长；超时后 grabber 释放交给最后退出的 grabber 使用者。 */
     private static final long DECODER_THREAD_JOIN_TIMEOUT_MILLIS = 2_000L;
+    /** 配置的 I/O 超时为 0（FFmpeg 语义为无限等待）时使用的默认值，单位微秒。 */
+    static final long DEFAULT_IO_TIMEOUT_MICROS = 5_000_000L;
+    /** 单次网络 I/O 等待上限，单位微秒；open/seek/grab 都在持锁时做网络 I/O，必须有界。 */
+    static final long MAX_IO_TIMEOUT_MICROS = 30_000_000L;
+    /** HTTP 断线重连的次数与累计退避上限（FFmpeg 7.1 默认分别为无限次与 256 秒）。 */
+    static final int RECONNECT_MAX_RETRIES = 3;
+    static final int RECONNECT_DELAY_TOTAL_MAX_SECONDS = 10;
     private final AtomicBoolean isOpen = new AtomicBoolean(false);
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
     private final AtomicBoolean isEnded = new AtomicBoolean(false);
     private final AtomicBoolean closeRequested = new AtomicBoolean(false);
     private final AtomicBoolean metricsDecoderOpened = new AtomicBoolean(false);
     private final AtomicLong decodeGeneration = new AtomicLong(0);
+    /** 正在执行的 open() 数量；close() 据此区分"打开前关闭"（无操作）与"打开中关闭"（必须中止打开）。 */
+    private final AtomicInteger openInProgress = new AtomicInteger(0);
+    /**
+     * 当前可能触碰 grabber 的使用者数量（open/seek/close/查询调用与存活的解码线程）。
+     * close() 请求后，计数归零的那个使用者负责释放 grabber，保证慢网络占用者退出后一定有人清理，
+     * 且清理方不会在网络等待上阻塞（计数归零时不存在持锁做网络 I/O 的使用者）。
+     */
+    private final AtomicInteger grabberUsers = new AtomicInteger(0);
     private static final int DECODER_MAX_AUDIO_FRAMES = 128; // 低于 100 frame 对于 bilibili hls 直播切片可能会卡顿
     private static final int DECODER_MAX_VIDEO_FRAMES = 24;
     private final AtomicBoolean lowOverhead = new AtomicBoolean(false);
@@ -69,9 +89,36 @@ public class FfmpegDecoder implements Decoder {
 
     public void open() {
         if (isOpen.get()) return;
+        if (closeRequested.get()) {
+            throw new IllegalStateException("解码器已关闭，不能重新打开");
+        }
+        // 先登记"打开中"：之后到达的 close() 会发出关闭信号让本次打开中止，而不是当作打开前关闭直接返回
+        openInProgress.incrementAndGet();
+        beginGrabberUse();
+        try {
+            if (openGrabbers()) {
+                startDecoder();
+            }
+        } finally {
+            openInProgress.decrementAndGet();
+            endGrabberUseQuietly();
+        }
+    }
+
+    /**
+     * 持两把写锁创建并启动 grabber。每次可能阻塞在网络上的 start() 之后都检查关闭请求，
+     * 打开过程中被 close() 时在这里释放已创建的 grabber 并抛出异常。
+     *
+     * @return true 表示本次调用完成了打开；false 表示已被并发的 open() 打开
+     */
+    private boolean openGrabbers() {
         masterGrabberLock.writeLock().lock();
         audioGrabberLock.writeLock().lock();
         try {
+            if (isOpen.get()) {
+                return false;
+            }
+            throwIfCloseRequested();
             if (colorSpaceConfigurer == null) {
                 colorSpaceConfigurer = new FfmpegSwsColorSpaceConfigurer();
             }
@@ -80,6 +127,7 @@ public class FfmpegDecoder implements Decoder {
             if (config.getEnableVideo()) {
                 masterGrabber = buildGrabber(mediaDisc.getUrl(), true);
                 masterGrabber.start();
+                throwIfCloseRequested();
                 applyRuntimeVideoState(masterGrabber);
             }
 
@@ -96,6 +144,7 @@ public class FfmpegDecoder implements Decoder {
                     audioGrabber = buildGrabber(audioUrl, false);
                     audioGrabber.start();
                 }
+                throwIfCloseRequested();
             }
 
             if (masterGrabber == null) {
@@ -104,12 +153,15 @@ public class FfmpegDecoder implements Decoder {
 
             isEnded.set(false);
             isClosed.set(false);
-            closeRequested.set(false);
             isOpen.set(true);
             if (metricsDecoderOpened.compareAndSet(false, true)) {
                 DecoderMetrics.tracker().onDecoderOpened();
             }
-            LOGGER.info("打开媒体完成. 长度 {} 地址 {}", getDuration(), mediaDisc.getUrl());
+            // 先置 isOpen/打开计数再检查：并发的 close() 要么在这里被看到并由 catch 释放 grabber，
+            // 要么在之后把 isOpen 改回 false 并扣回打开计数。
+            throwIfCloseRequested();
+            LOGGER.info("打开媒体完成. 长度 {} 地址 {}", masterGrabber.getLengthInTime(), mediaDisc.getUrl());
+            return true;
         } catch (Exception e) {
             LOGGER.info("打开解码器失败. 地址 {}", mediaDisc.getUrl());
             RuntimeException cleanupError = null;
@@ -121,6 +173,9 @@ public class FfmpegDecoder implements Decoder {
             isOpen.set(false);
             isClosed.set(true);
             isEnded.set(true);
+            if (metricsDecoderOpened.compareAndSet(true, false)) {
+                DecoderMetrics.tracker().onDecoderClosed();
+            }
 
             if (e instanceof RuntimeException runtimeException) {
                 if (cleanupError != null) {
@@ -135,61 +190,57 @@ public class FfmpegDecoder implements Decoder {
             }
             throw wrapped;
         } finally {
-            masterGrabberLock.writeLock().unlock();
             audioGrabberLock.writeLock().unlock();
+            masterGrabberLock.writeLock().unlock();
         }
+    }
 
-        startDecoder();
+    private void throwIfCloseRequested() {
+        if (closeRequested.get()) {
+            throw new IllegalStateException("解码器在打开过程中被关闭");
+        }
     }
 
     public void close() {
-        boolean shouldCloseStreams = false;
-        Thread masterThread = null;
-        Thread audioThread = null;
-        RuntimeException closeError = null;
-        masterGrabberLock.writeLock().lock();
-        audioGrabberLock.writeLock().lock();
-
-        try {
-            if (!isOpen.get() && masterGrabber == null && audioGrabber == null) {
-                return;
-            }
-
-            isOpen.set(false);
-            isClosed.set(true);
-            closeRequested.set(true);
-            decodeGeneration.incrementAndGet();
-            masterThread = masterDecoderThread;
-            audioThread = audioDecodeThread;
-            clearQueue();
-            shouldCloseStreams = true;
-        } finally {
-            masterGrabberLock.writeLock().unlock();
-            audioGrabberLock.writeLock().unlock();
+        // 先读打开计数：读到 0 时要么 open() 尚未开始（视为打开前关闭，保持无操作），
+        // 要么已经结束（成功则 isOpen/grabber 已可见，失败则已自行清理）。
+        if (openInProgress.get() == 0 && !isOpen.get() && masterGrabber == null && audioGrabber == null) {
+            return;
         }
 
-        interruptDecoderThread(masterThread);
-        interruptDecoderThread(audioThread);
-        awaitDecoderThreadShutdown(masterThread, true);
-        awaitDecoderThreadShutdown(audioThread, false);
-
-        masterGrabberLock.writeLock().lock();
-        audioGrabberLock.writeLock().lock();
+        beginGrabberUse();
+        RuntimeException closeError = null;
         try {
-            closeGrabbersUnsafe();
-        } catch (RuntimeException e) {
-            closeError = e;
+            // 第一阶段：无锁发出关闭信号。解码线程可能正卡在原生 grab() 中并持有读锁，
+            // 此时若先抢写锁，close() 会被一起卡住直到网络超时。
+            boolean firstCloseRequest = closeRequested.compareAndSet(false, true);
+            isOpen.set(false);
+            isClosed.set(true);
+            decodeGeneration.incrementAndGet();
+            Thread masterThread = masterDecoderThread;
+            Thread audioThread = audioDecodeThread;
+            clearQueue();
+            interruptDecoderThread(masterThread);
+            interruptDecoderThread(audioThread);
+
+            // 第二阶段：有限时间等待解码线程退出（重复 close 不再重复等待）
+            if (firstCloseRequest) {
+                awaitDecoderThreadsShutdown(masterThread, audioThread);
+            }
         } finally {
-            audioGrabberLock.writeLock().unlock();
-            masterGrabberLock.writeLock().unlock();
-            if (shouldCloseStreams) {
-                videoStream.close();
-                audioStream.close();
-            }
-            isEnded.set(true);
-            if (metricsDecoderOpened.compareAndSet(true, false)) {
-                DecoderMetrics.tracker().onDecoderClosed();
-            }
+            // 第三阶段：退出使用者登记。若本次是最后一个使用者就地释放 grabber；
+            // 否则由仍在使用 grabber 的 open/seek/解码线程在退出时释放，close() 不在网络等待上阻塞。
+            closeError = endGrabberUse();
+        }
+        if (masterGrabber != null || audioGrabber != null) {
+            LOGGER.warn("解码器关闭时 grabber 仍被占用，释放推迟到最后一个占用方退出后执行: url={}", mediaDisc.getUrl());
+        }
+
+        videoStream.close();
+        audioStream.close();
+        isEnded.set(true);
+        if (metricsDecoderOpened.compareAndSet(true, false)) {
+            DecoderMetrics.tracker().onDecoderClosed();
         }
 
         if (closeError != null) {
@@ -198,29 +249,81 @@ public class FfmpegDecoder implements Decoder {
     }
 
     public void startDecoder() {
+        if (closeRequested.get()) {
+            return;
+        }
         isEnded.set(false);
-        closeRequested.set(false);
 
+        // 先登记线程再启动：线程立即退出时其 finally 清空登记，不会留下已死线程的引用
         if (masterGrabber != null && masterDecoderThread == null) {
-            Thread thread = new Thread(this::masterDecodeLoop);
-            thread.setDaemon(true);
-            thread.setName("mcedia-decoder-thread-master");
-            thread.start();
+            Thread thread = newDecoderThread(this::masterDecodeLoop, "mcedia-decoder-thread-master");
             masterDecoderThread = thread;
+            startDecoderThread(thread);
         }
 
         if (audioGrabber != null && audioDecodeThread == null) {
-            Thread thread = new Thread(this::audioDecodeLoop);
-            thread.setDaemon(true);
-            thread.setName("mcedia-decoder-thread-audio");
-            thread.start();
+            Thread thread = newDecoderThread(this::audioDecodeLoop, "mcedia-decoder-thread-audio");
             audioDecodeThread = thread;
+            startDecoderThread(thread);
         }
     }
 
-    private FFmpegFrameGrabber buildGrabber(String url, boolean isVideoGrabber) {
+    /** 解码线程在整个生命周期内都算作 grabber 使用者，退出时若是最后一个使用者负责补做释放。 */
+    private Thread newDecoderThread(Runnable decodeLoop, String name) {
+        Thread thread = new Thread(() -> {
+            try {
+                decodeLoop.run();
+            } finally {
+                endGrabberUseQuietly();
+            }
+        });
+        thread.setDaemon(true);
+        thread.setName(name);
+        return thread;
+    }
 
-        var grabber = new FFmpegFrameGrabber(url);
+    private void startDecoderThread(Thread thread) {
+        beginGrabberUse();
+        try {
+            thread.start();
+        } catch (RuntimeException | Error e) {
+            if (masterDecoderThread == thread) {
+                masterDecoderThread = null;
+            }
+            if (audioDecodeThread == thread) {
+                audioDecodeThread = null;
+            }
+            endGrabberUseQuietly();
+            throw e;
+        }
+    }
+
+    /** 创建未配置的 grabber；包内可见以便测试替换原生实现。 */
+    FFmpegFrameGrabber newGrabber(String url) {
+        return new FFmpegFrameGrabber(url);
+    }
+
+    /** 把 FFmpeg 的 I/O 超时（微秒）限制在有限区间内：0 在 FFmpeg 中表示无限等待，不允许透传。 */
+    static long effectiveIoTimeoutMicros(long configuredMicros) {
+        if (configuredMicros <= 0L) {
+            return DEFAULT_IO_TIMEOUT_MICROS;
+        }
+        return Math.min(configuredMicros, MAX_IO_TIMEOUT_MICROS);
+    }
+
+    private static boolean isRemoteUrl(String url) {
+        int schemeEnd = url.indexOf("://");
+        return schemeEnd > 0 && !url.regionMatches(true, 0, "file", 0, schemeEnd);
+    }
+
+    FFmpegFrameGrabber buildGrabber(String url, boolean isVideoGrabber) {
+
+        var grabber = newGrabber(url);
+        String ioTimeout = String.valueOf(effectiveIoTimeoutMicros(config.getTimeout()));
+        if (isRemoteUrl(url)) {
+            // rw_timeout 是所有协议通用的 URLContext 选项：保证 start()/grab()/seek 的单次网络等待有界
+            grabber.setOption("rw_timeout", ioTimeout);
+        }
         if (url.startsWith("http")) {
             StringBuilder headerStrBuilder = new StringBuilder();
 
@@ -241,8 +344,9 @@ public class FfmpegDecoder implements Decoder {
             grabber.setOption("reconnect", "1");
             grabber.setOption("reconnect_streamed", "1");
             grabber.setOption("reconnect_delay_max", "5");
-            grabber.setOption("timeout", String.valueOf(config.getTimeout()));
-            grabber.setOption("rw_timeout", String.valueOf(config.getTimeout()));
+            grabber.setOption("reconnect_max_retries", String.valueOf(RECONNECT_MAX_RETRIES));
+            grabber.setOption("reconnect_delay_total_max", String.valueOf(RECONNECT_DELAY_TOTAL_MAX_SECONDS));
+            grabber.setOption("timeout", ioTimeout);
         }
 
         grabber.setOption("buffer_size", String.valueOf(config.getBufferSize()));
@@ -296,31 +400,54 @@ public class FfmpegDecoder implements Decoder {
 
     @Override
     public long getDuration() {
-        masterGrabberLock.readLock().lock();
+        beginGrabberUse();
         try {
-            if (masterGrabber == null) return 0;
-            return masterGrabber.getLengthInTime();
+            masterGrabberLock.readLock().lock();
+            try {
+                if (masterGrabber == null) return 0;
+                return masterGrabber.getLengthInTime();
+            } finally {
+                masterGrabberLock.readLock().unlock();
+            }
         } finally {
-            masterGrabberLock.readLock().unlock();
+            endGrabberUseQuietly();
         }
     }
 
     @Override
     public long getTime() {
-        masterGrabberLock.readLock().lock();
+        beginGrabberUse();
         try {
-            if (masterGrabber == null) return 0;
-            return masterGrabber.getTimestamp();
+            masterGrabberLock.readLock().lock();
+            try {
+                if (masterGrabber == null) return 0;
+                return masterGrabber.getTimestamp();
+            } finally {
+                masterGrabberLock.readLock().unlock();
+            }
         } finally {
-            masterGrabberLock.readLock().unlock();
+            endGrabberUseQuietly();
         }
     }
 
     @Override
     public void seek(long time) {
+        beginGrabberUse();
+        try {
+            seekUnderLock(time);
+        } finally {
+            // seek 期间若被 close() 且本次是最后一个使用者，由这里补做被推迟的 grabber 释放
+            endGrabberUseQuietly();
+        }
+    }
+
+    private void seekUnderLock(long time) {
         masterGrabberLock.writeLock().lock();
         audioGrabberLock.writeLock().lock();
         try {
+            if (closeRequested.get()) {
+                return;
+            }
             if (isLiveStream(masterGrabber) || isLiveStream(audioGrabber)) {
                 LOGGER.debug("忽略直播流 seek 请求: target={} url={}", time, mediaDisc.getUrl());
                 return;
@@ -359,14 +486,19 @@ public class FfmpegDecoder implements Decoder {
     public void setRuntimeVideoEnabled(boolean enabled) {
         boolean effectiveEnabled = enabled && config.getEnableVideo();
         runtimeVideoEnabled.set(effectiveEnabled);
-        masterGrabberLock.writeLock().lock();
+        beginGrabberUse();
         try {
-            applyRuntimeVideoState(masterGrabber);
-            if (!effectiveEnabled) {
-                videoStream.clear();
+            masterGrabberLock.writeLock().lock();
+            try {
+                applyRuntimeVideoState(masterGrabber);
+                if (!effectiveEnabled) {
+                    videoStream.clear();
+                }
+            } finally {
+                masterGrabberLock.writeLock().unlock();
             }
         } finally {
-            masterGrabberLock.writeLock().unlock();
+            endGrabberUseQuietly();
         }
     }
 
@@ -384,9 +516,36 @@ public class FfmpegDecoder implements Decoder {
         getAudioStream().clear();
     }
 
-    private void waitForLowOverheadVideoCapacity() throws InterruptedException {
-        while (lowOverhead.get() && videoStream.size() >= LOW_OVERHEAD_MAX_VIDEO_FRAMES) {
-            Thread.sleep(1L);
+    private int videoCapacityLimit() {
+        return lowOverhead.get() ? LOW_OVERHEAD_MAX_VIDEO_FRAMES : DECODER_MAX_VIDEO_FRAMES;
+    }
+
+    /**
+     * 把帧放入流中，必要时等待空位（低开销模式下上限更小）。
+     * <p>
+     * 等待期间若解码器关闭、发生 seek（代次变化）或对应轨道被运行时禁用则放弃入队。
+     * 未能入队（包括被中断）的帧在这里关闭，避免原生内存泄漏。
+     *
+     * @return true 表示已入队，所有权已交给流
+     */
+    private <T extends Closeable> boolean enqueueFrame(FrameStream<T> stream, T frame, int capacityLimit,
+                                                       long generation, AtomicBoolean trackEnabled) throws InterruptedException {
+        boolean accepted = false;
+        try {
+            accepted = stream.offer(frame, capacityLimit, () -> trackEnabled.get() && shouldAcceptFrames(generation));
+            return accepted;
+        } finally {
+            if (!accepted) {
+                closeFrameQuietly(frame);
+            }
+        }
+    }
+
+    private static void closeFrameQuietly(Closeable frame) {
+        try {
+            frame.close();
+        } catch (IOException | RuntimeException e) {
+            LOGGER.debug("关闭未入队的帧失败", e);
         }
     }
 
@@ -394,6 +553,19 @@ public class FfmpegDecoder implements Decoder {
         return grabber != null && grabber.getLengthInTime() < 0;
     }
 
+    /**
+     * 运行时关闭视频时只跳过 swscale（经 MixinFFmpegFrameGrabber 拦截私有 processImage()），视频包仍照常解码。
+     * <p>
+     * 已核实 JavaCV 1.5.11 的公共 {@code grabFrame(doAudio, doVideo, doProcessing, keyFrames, doData)} 不能安全替代：
+     * <ul>
+     *   <li>{@code doProcessing=false} 同时跳过 processImage() 与 processSamples()，音频不再重采样到配置的格式/采样率；</li>
+     *   <li>{@code doVideo=false} 在 avcodec_send_packet 之前直接丢弃视频包，解码器参考帧断档，
+     *       重新启用视频后要到下一个关键帧才恢复（直播长 GOP 下花屏/灰屏可达数秒）；</li>
+     *   <li>没有音频流的主 grabber 在 {@code doVideo=false && doData=false} 时立即返回 null，会被解码循环当作 EOF；
+     *       改为 {@code doData=true} 则会在不返回的情况下持续读完网络流。</li>
+     * </ul>
+     * 因此保留 Mixin 与 {@link FfmpegProcessImageFlags} 公开 API。
+     */
     private void applyRuntimeVideoState(@Nullable FFmpegFrameGrabber grabber) {
         if (grabber != null) {
             FfmpegProcessImageFlags.setProcessImage(grabber, runtimeVideoEnabled.get());
@@ -406,17 +578,76 @@ public class FfmpegDecoder implements Decoder {
         }
     }
 
-    private void awaitDecoderThreadShutdown(@Nullable Thread thread, boolean master) {
-        if (thread == null || !thread.isAlive()) {
-            return;
+    private static boolean isThreadRunning(@Nullable Thread thread) {
+        return thread != null && thread.isAlive() && thread != Thread.currentThread();
+    }
+
+    /**
+     * 在共享的总时限内等待解码线程退出；调用线程被中断时不再继续等待，但保留中断标记。
+     */
+    private void awaitDecoderThreadsShutdown(@Nullable Thread masterThread, @Nullable Thread audioThread) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DECODER_THREAD_JOIN_TIMEOUT_MILLIS);
+        boolean interrupted = false;
+        for (Thread thread : new Thread[]{masterThread, audioThread}) {
+            if (interrupted || !isThreadRunning(thread)) {
+                continue;
+            }
+            long remainingNanos = deadline - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                break;
+            }
+            try {
+                TimeUnit.NANOSECONDS.timedJoin(thread, remainingNanos);
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
         }
-        try {
-            thread.join(DECODER_THREAD_JOIN_TIMEOUT_MILLIS);
-        } catch (InterruptedException e) {
+        if (interrupted) {
             Thread.currentThread().interrupt();
         }
-        if (thread.isAlive()) {
-            LOGGER.warn("等待{}解码线程退出超时: thread={}", master ? "主" : "音频", thread.getName());
+        if (isThreadRunning(masterThread)) {
+            LOGGER.warn("等待主解码线程退出超时: thread={}", masterThread.getName());
+        }
+        if (isThreadRunning(audioThread)) {
+            LOGGER.warn("等待音频解码线程退出超时: thread={}", audioThread.getName());
+        }
+    }
+
+    private void beginGrabberUse() {
+        grabberUsers.incrementAndGet();
+    }
+
+    /**
+     * 退出 grabber 使用者登记；必须在释放本线程持有的 grabber 锁之后调用。
+     * 关闭已请求且本次是最后一个使用者时就地释放 grabber。此时不存在持锁做网络 I/O 的使用者
+     * （close 之后 open 直接失败、seek 立即返回、不再启动解码线程），获取写锁只会短暂等待。
+     *
+     * @return 释放 grabber 时的异常，没有则为 null
+     */
+    @Nullable
+    private RuntimeException endGrabberUse() {
+        if (grabberUsers.decrementAndGet() != 0 || !closeRequested.get()) {
+            return null;
+        }
+        masterGrabberLock.writeLock().lock();
+        audioGrabberLock.writeLock().lock();
+        try {
+            if (closeRequested.get()) {
+                closeGrabbersUnsafe();
+            }
+            return null;
+        } catch (RuntimeException e) {
+            return e;
+        } finally {
+            audioGrabberLock.writeLock().unlock();
+            masterGrabberLock.writeLock().unlock();
+        }
+    }
+
+    private void endGrabberUseQuietly() {
+        RuntimeException error = endGrabberUse();
+        if (error != null) {
+            LOGGER.warn("推迟释放 grabber 失败: url={}", mediaDisc.getUrl(), error);
         }
     }
 
@@ -513,32 +744,18 @@ public class FfmpegDecoder implements Decoder {
                     DecoderMetrics.tracker().onAudioDecodeLatencySample(decodeElapsedNanos);
                 }
 
-                if (acceptAudio && !acceptVideo) {
-                    getAudioStream().put(new FfmpegAudioFrame(frame));
-                    continue;
-                }
-
-                if (acceptVideo && !acceptAudio) {
-                    if (lowOverhead.get()) {
-                        waitForLowOverheadVideoCapacity();
-                    }
-                    videoStream.put(new FfmpegVideoFrame(frame));
+                if (!acceptAudio && !acceptVideo) {
+                    frame.close();
                     continue;
                 }
 
                 if (acceptAudio) {
-                    getAudioStream().put(new FfmpegAudioFrame(frame));
+                    enqueueFrame(audioStream, new FfmpegAudioFrame(frame), DECODER_MAX_AUDIO_FRAMES, generation, runtimeAudioEnabled);
                 }
 
                 if (acceptVideo) {
-                    if (lowOverhead.get()) {
-                        waitForLowOverheadVideoCapacity();
-                    }
-                    videoStream.put(new FfmpegVideoFrame(frame));
-                    continue;
+                    enqueueFrame(videoStream, new FfmpegVideoFrame(frame), videoCapacityLimit(), generation, runtimeVideoEnabled);
                 }
-
-                frame.close();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -547,7 +764,9 @@ public class FfmpegDecoder implements Decoder {
                 LOGGER.error("在解码循环中发生未捕获的错误", e);
             }
         } finally {
-            masterDecoderThread = null;
+            if (masterDecoderThread == Thread.currentThread()) {
+                masterDecoderThread = null;
+            }
             updateEndedStateIfStopped();
         }
     }
@@ -559,7 +778,7 @@ public class FfmpegDecoder implements Decoder {
                 Frame frame;
                 FFmpegFrameGrabber currentAudioGrabber;
 
-                masterGrabberLock.readLock().lock();
+                // 只持音频锁：grabSamples() 可能长时间等待网络，不能连带挡住主流的 seek/close/运行时切换
                 audioGrabberLock.readLock().lock();
                 try {
                     currentAudioGrabber = audioGrabber;
@@ -582,7 +801,6 @@ public class FfmpegDecoder implements Decoder {
                     break;
                 } finally {
                     audioGrabberLock.readLock().unlock();
-                    masterGrabberLock.readLock().unlock();
                 }
                 if (frame == null) {
                     break;
@@ -594,7 +812,7 @@ public class FfmpegDecoder implements Decoder {
                     continue;
                 }
                 if (isAudio && runtimeAudioEnabled.get()) {
-                    audioStream.put(new FfmpegAudioFrame(frame));
+                    enqueueFrame(audioStream, new FfmpegAudioFrame(frame), DECODER_MAX_AUDIO_FRAMES, generation, runtimeAudioEnabled);
                     continue;
                 }
                 frame.close();
@@ -606,7 +824,9 @@ public class FfmpegDecoder implements Decoder {
                 LOGGER.error("在解码循环中发生未捕获的错误", e);
             }
         } finally {
-            audioDecodeThread = null;
+            if (audioDecodeThread == Thread.currentThread()) {
+                audioDecodeThread = null;
+            }
             updateEndedStateIfStopped();
         }
     }

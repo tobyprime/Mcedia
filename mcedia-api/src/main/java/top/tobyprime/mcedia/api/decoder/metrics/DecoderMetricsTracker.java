@@ -29,5 +29,10 @@ public interface DecoderMetricsTracker {
 
     void onDecoderStateChanged(String state);
 
+    /** Numeric fast path; existing trackers keep receiving their original notification. */
+    default void onDecoderStateChanged(int active, int throttled, int suspended) {
+        onDecoderStateChanged("active=" + active + ",throttled=" + throttled + ",suspended=" + suspended);
+    }
+
     DecoderMetricsSnapshot snapshot();
 }

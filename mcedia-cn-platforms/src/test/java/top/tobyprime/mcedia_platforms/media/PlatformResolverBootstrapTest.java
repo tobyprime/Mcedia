@@ -37,6 +37,7 @@ class PlatformResolverBootstrapTest {
     private static Method trustedBilibiliMediaCookie;
     private static Method extractBilibiliPlayInfo;
     private static Method resolveBilibiliInternal;
+    private static Method parseDouyinRouterData;
     private static java.lang.reflect.Field wbiMixinKey;
     private static java.lang.reflect.Field wbiCachedDay;
 
@@ -77,6 +78,8 @@ class PlatformResolverBootstrapTest {
         extractBilibiliPlayInfo.setAccessible(true);
         resolveBilibiliInternal = PlatformResolverBootstrap.class.getDeclaredMethod("resolveBilibiliInternal", String.class);
         resolveBilibiliInternal.setAccessible(true);
+        parseDouyinRouterData = PlatformResolverBootstrap.class.getDeclaredMethod("parseDouyinRouterData", String.class);
+        parseDouyinRouterData.setAccessible(true);
         wbiMixinKey = top.tobyprime.mcedia_platforms.auth.BilibiliWbiSign.class.getDeclaredField("cachedMixinKey");
         wbiMixinKey.setAccessible(true);
         wbiCachedDay = top.tobyprime.mcedia_platforms.auth.BilibiliWbiSign.class.getDeclaredField("cachedDay");
@@ -172,6 +175,7 @@ class PlatformResolverBootstrapTest {
         root.addProperty("code", 0);
         var data = new JsonObject();
         data.addProperty("quality", 80);
+        data.add("accept_quality", JsonParser.parseString("[80,64,32,16]"));
         var dash = new JsonObject();
         var video = new JsonArray();
         video.add(playurlTrack("80", 1920, 1080,
@@ -184,6 +188,45 @@ class PlatformResolverBootstrapTest {
         data.add("dash", dash);
         root.add("data", data);
         return root;
+    }
+
+    /** 一次 playurl 返回的完整 DASH 轨道表（8K 账号视角：4K/1080P60/1080P/720P 全部可用）。 */
+    private static JsonObject fullBilibiliPlayurlResponse() {
+        var root = new JsonObject();
+        root.addProperty("code", 0);
+        var data = new JsonObject();
+        data.addProperty("quality", 120);
+        data.add("accept_quality", JsonParser.parseString("[120,116,80,64,32,16]"));
+        var dash = new JsonObject();
+        var video = new JsonArray();
+        video.add(playurlTrack("120", 3840, 2160, "https://upos-sz-estgoss.bilivideo.com/v/120.m4s"));
+        var p60 = playurlTrack("116", 1920, 1080, "https://upos-sz-estgoss.bilivideo.com/v/116.m4s");
+        var p30 = playurlTrack("80", 1920, 1080, "https://upos-sz-estgoss.bilivideo.com/v/80.m4s");
+        p30.addProperty("frameRate", "30");
+        video.add(p30);
+        video.add(p60);
+        video.add(playurlTrack("64", 1280, 720, "https://upos-sz-estgoss.bilivideo.com/v/64.m4s"));
+        var audio = new JsonArray();
+        audio.add(playurlTrack("30280", 0, 0, "https://upos-sz-estgoss.bilivideo.com/a/30280.m4s"));
+        dash.add("video", video);
+        dash.add("audio", audio);
+        data.add("dash", dash);
+        root.add("data", data);
+        return root;
+    }
+
+    private static void installFixtureBilibiliLogin() throws Exception {
+        var properties = new java.util.Properties();
+        properties.setProperty("BILIBILI_COOKIES", "SESSDATA=fixture; DedeUserID=385677210");
+        properties.setProperty("BILIBILI_BUVID3", "fixture-buvid3");
+        properties.setProperty("BILIBILI_BUVID4", "fixture-buvid4");
+        BilibiliCookie.fromProperties(properties);
+        wbiMixinKey.set(null, "fixture-mixin-key");
+        wbiCachedDay.setLong(null, System.currentTimeMillis() / 86400_000);
+    }
+
+    private static List<HttpRequest> playurlRequests(List<HttpRequest> requests) {
+        return requests.stream().filter(request -> request.uri().getPath().endsWith("/playurl")).toList();
     }
 
     private static JsonObject realBilibiliDashResponse() {
@@ -236,7 +279,7 @@ class PlatformResolverBootstrapTest {
     }
 
     @Test
-    void usesExactModRequestsAndReproducesServerLimitedQuality() throws Exception {
+    void defaultResolveUsesSinglePlayurlRequestAndSelectsBestDashTrack() throws Exception {
         var requests = new ArrayList<HttpRequest>();
         PlatformResolverBootstrap.setBilibiliHttpTransportForTests(request -> {
             requests.add(request);
@@ -244,36 +287,26 @@ class PlatformResolverBootstrapTest {
             if (uri.getPath().equals("/x/web-interface/view")) {
                 return new FixtureResponse(request, realBilibiliViewResponse().toString());
             }
-            if (uri.getPath().equals("/x/player/wbi/playurl")) {
-                var qn = queryValue(uri, "qn");
-                if ("120".equals(qn)) {
-                    var root = new JsonObject();
-                    root.addProperty("code", 0);
-                    root.add("data", realBilibiliDashResponse());
-                    return new FixtureResponse(request, root.toString());
-                }
-                return new FixtureResponse(request, limitedBilibiliPlayurlResponse().toString());
-            }
-            assertEquals("/x/player/playurl", uri.getPath());
-            return new FixtureResponse(request, limitedBilibiliPlayurlResponse().toString());
+            assertEquals("/x/player/wbi/playurl", uri.getPath());
+            var root = new JsonObject();
+            root.addProperty("code", 0);
+            var data = realBilibiliDashResponse();
+            data.add("accept_quality", JsonParser.parseString("[127,120,80,64,32,16]"));
+            root.add("data", data);
+            return new FixtureResponse(request, root.toString());
         });
         try {
-            var properties = new java.util.Properties();
-            properties.setProperty("BILIBILI_COOKIES", "SESSDATA=fixture; DedeUserID=385677210");
-            properties.setProperty("BILIBILI_BUVID3", "fixture-buvid3");
-            properties.setProperty("BILIBILI_BUVID4", "fixture-buvid4");
-            BilibiliCookie.fromProperties(properties);
-            wbiMixinKey.set(null, "fixture-mixin-key");
-            wbiCachedDay.setLong(null, System.currentTimeMillis() / 86400_000);
+            installFixtureBilibiliLogin();
             MediaResolverSettings.setResolutionLimit(0);
 
             var result = (PlatformMedia) resolveBilibiliInternal.invoke(null, "https://www.bilibili.com/video/BV1z73MzAEeb/");
 
             assertEquals("https://api.bilibili.com/x/web-interface/view?bvid=BV1z73MzAEeb", requests.get(0).uri().toString());
-            assertEquals(List.of("/x/player/wbi/playurl", "/x/player/wbi/playurl"),
-                    requests.subList(1, requests.size()).stream().map(request -> request.uri().getPath()).toList());
-            assertEquals(List.of("127", "120"),
-                    requests.subList(1, requests.size()).stream()
+            assertEquals(2, requests.size(), "默认路径只应发出 view + 一次 playurl");
+            assertEquals(List.of("/x/player/wbi/playurl"),
+                    playurlRequests(requests).stream().map(request -> request.uri().getPath()).toList());
+            assertEquals(List.of("127"),
+                    playurlRequests(requests).stream()
                             .map(request -> queryValue(request.uri(), "qn"))
                             .toList());
             var firstPlayurl = requests.get(1);
@@ -295,9 +328,79 @@ class PlatformResolverBootstrapTest {
             assertEquals("3840x2160", result.getInfo().getExtraMetadata().get("bilibili.selected_width") + "x"
                     + result.getInfo().getExtraMetadata().get("bilibili.selected_height"));
             assertEquals("120", result.getInfo().getExtraMetadata().get("bilibili.selected_qn"));
+            assertEquals("1", result.getInfo().getExtraMetadata().get("bilibili.playurl_requests"));
         } finally {
             PlatformResolverBootstrap.setBilibiliHttpTransportForTests(null);
         }
+    }
+
+    @Test
+    void serverLimitedDashDoesNotTriggerExtraQnRequests() throws Exception {
+        var requests = new ArrayList<HttpRequest>();
+        PlatformResolverBootstrap.setBilibiliHttpTransportForTests(request -> {
+            requests.add(request);
+            if (request.uri().getPath().equals("/x/web-interface/view")) {
+                return new FixtureResponse(request, realBilibiliViewResponse().toString());
+            }
+            // 账号权限只到 1080P：服务端只回 80 轨道，旧实现会继续按 120/116/80 阶梯重试
+            return new FixtureResponse(request, limitedBilibiliPlayurlResponse().toString());
+        });
+        try {
+            installFixtureBilibiliLogin();
+            MediaResolverSettings.setResolutionLimit(0);
+
+            var result = (PlatformMedia) resolveBilibiliInternal.invoke(null, "https://www.bilibili.com/video/BV1z73MzAEeb/");
+
+            assertEquals(1, playurlRequests(requests).size(), "服务端限档时不应再追加 qn 阶梯请求");
+            assertEquals("80", result.getInfo().getExtraMetadata().get("bilibili.selected_qn"));
+            assertEquals("80,64,32,16", result.getInfo().getExtraMetadata().get("bilibili.accept_quality"));
+        } finally {
+            PlatformResolverBootstrap.setBilibiliHttpTransportForTests(null);
+            MediaResolverSettings.setResolutionLimit(0);
+        }
+    }
+
+    @Test
+    void resolutionLimitIsAppliedLocallyFromSingleDashResponse() throws Exception {
+        var requests = new ArrayList<HttpRequest>();
+        PlatformResolverBootstrap.setBilibiliHttpTransportForTests(request -> {
+            requests.add(request);
+            if (request.uri().getPath().equals("/x/web-interface/view")) {
+                return new FixtureResponse(request, realBilibiliViewResponse().toString());
+            }
+            return new FixtureResponse(request, fullBilibiliPlayurlResponse().toString());
+        });
+        try {
+            installFixtureBilibiliLogin();
+            MediaResolverSettings.setResolutionLimit(1080);
+
+            var result = (PlatformMedia) resolveBilibiliInternal.invoke(null, "https://www.bilibili.com/video/BV1z73MzAEeb/");
+
+            var playurls = playurlRequests(requests);
+            assertEquals(1, playurls.size(), "分辨率上限应在一次 DASH 响应内本地选轨");
+            assertEquals("/x/player/playurl", playurls.get(0).uri().getPath());
+            assertEquals("116", queryValue(playurls.get(0).uri(), "qn"));
+            assertEquals("116", result.getInfo().getExtraMetadata().get("bilibili.selected_qn"));
+            assertEquals("1080", result.getInfo().getExtraMetadata().get("bilibili.selected_height"));
+            assertTrue(result.getPlayInfo().getUrl().endsWith("/v/116.m4s"));
+        } finally {
+            PlatformResolverBootstrap.setBilibiliHttpTransportForTests(null);
+            MediaResolverSettings.setResolutionLimit(0);
+        }
+    }
+
+    @Test
+    void dashTracksOutsideAcceptQualityAreIgnored() throws Exception {
+        var data = fullBilibiliPlayurlResponse().getAsJsonObject("data");
+        data.add("accept_quality", JsonParser.parseString("[80,64,32,16]"));
+
+        var result = invokeExtractBilibiliPlayInfo(data, null, 0, 127);
+        var diagnosticsMethod = result.getClass().getDeclaredMethod("diagnostics");
+        diagnosticsMethod.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var diagnostics = (java.util.Map<String, String>) diagnosticsMethod.invoke(result);
+
+        assertEquals("80", diagnostics.get("bilibili.selected_qn"));
     }
 
     @Test
@@ -533,6 +636,59 @@ class PlatformResolverBootstrapTest {
         var result = invokeExtractSupportedDouyinInput(input);
 
         assertEquals("https://v.douyin.com/-K9yAYyQFqk/", result);
+    }
+
+    private static String douyinRouterData(String itemListJson) {
+        return "{\"loaderData\":{\"video_(id)/page\":{\"videoInfoRes\":{\"status_code\":0,\"item_list\":"
+                + itemListJson + ",\"filter_list\":[]}}}}";
+    }
+
+    private Object invokeParseDouyinRouterData(String json) throws Throwable {
+        try {
+            return parseDouyinRouterData.invoke(null, json);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    @Test
+    void parsesDouyinRouterDataIntoPlayableMedia() throws Throwable {
+        var json = douyinRouterData("[{\"desc\":\"fixture\",\"author\":{\"nickname\":\"up\"},"
+                + "\"video\":{\"play_addr\":{\"url_list\":[\"https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v0\"]}}}]");
+
+        var media = (PlatformMedia) invokeParseDouyinRouterData(json);
+
+        assertEquals("fixture", media.getInfo().getTitle());
+        assertEquals("up", media.getInfo().getArtist());
+        assertEquals("https://aweme.snssdk.com/aweme/v1/play/?video_id=v0", media.getPlayInfo().getUrl());
+    }
+
+    @Test
+    void douyinEmptyItemListReportsRiskControlClearly() {
+        var json = "{\"loaderData\":{\"video_(id)/page\":{\"videoInfoRes\":{\"status_code\":0,\"item_list\":[],"
+                + "\"filter_list\":[{\"filter_reason\":\"risk_control\",\"detail_msg\":\"访问频繁\"}]}}}}";
+
+        var error = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> invokeParseDouyinRouterData(json));
+
+        assertTrue(error.getMessage().contains("抖音"), error.getMessage());
+        assertTrue(error.getMessage().contains("访问频繁"), error.getMessage());
+    }
+
+    @Test
+    void douyinMissingFieldsFailWithClearMessageInsteadOfNpe() {
+        for (var json : List.of(
+                "{}",
+                "{\"loaderData\":{}}",
+                "{\"loaderData\":{\"video_(id)/page\":{}}}",
+                douyinRouterData("[{\"desc\":\"x\"}]"),
+                douyinRouterData("[{\"video\":{\"play_addr\":{\"url_list\":[]}}}]"),
+                douyinRouterData("[null]"),
+                "not json")) {
+            var error = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> invokeParseDouyinRouterData(json), json);
+            assertTrue(error.getMessage().startsWith("抖音"), error.getMessage());
+        }
     }
 
     @Test

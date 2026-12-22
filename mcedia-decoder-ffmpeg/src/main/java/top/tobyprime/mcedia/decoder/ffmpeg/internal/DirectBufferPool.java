@@ -95,8 +95,33 @@ public final class DirectBufferPool {
         POOL.release(buffer);
     }
 
-    static void clearPoolForTests() {
+    /** 释放池中所有闲置（未被租用）的直接内存；正在使用中的缓冲区不受影响。 */
+    public static void clearRetained() {
         POOL.clearRetained();
+    }
+
+    /**
+     * 进入空闲模式：立即释放所有闲置缓冲区，并且在 {@link #exitIdle()} 之前把任何归还的缓冲区直接释放而不再入池。
+     * <p>
+     * 解码器关闭是异步的（IO 线程上执行），空闲后仍可能有帧被晚归还；空闲模式保证这些晚归还的缓冲区
+     * 不会重新堆积在池里。租用中的缓冲区不受影响，仍可正常分配（只是归还时不再复用）。可重复调用。
+     */
+    public static void enterIdle() {
+        POOL.setIdle(true);
+    }
+
+    /** 退出空闲模式，恢复归还入池复用。可重复调用。 */
+    public static void exitIdle() {
+        POOL.setIdle(false);
+    }
+
+    public static boolean isIdle() {
+        return POOL.isIdle();
+    }
+
+    static void clearPoolForTests() {
+        exitIdle();
+        clearRetained();
     }
 
     static PoolStats poolStatsForTests() {
@@ -165,6 +190,8 @@ public final class DirectBufferPool {
 
         private long retainedBytes;
         private long nextLeaseId = 1L;
+        /** 空闲模式：归还即释放、不入池。受 lock 保护。 */
+        private boolean idle;
 
         private TieredPool(long maxRetainedBytes) {
             this.maxRetainedBytes = maxRetainedBytes;
@@ -258,8 +285,10 @@ public final class DirectBufferPool {
                 root.clear();
                 root.order(ByteOrder.nativeOrder());
 
-                toClean = evictUntilFitsLocked(record.tierSize);
-                if (record.tierSize > 0 && retainedBytes + record.tierSize <= maxRetainedBytes) {
+                if (!idle) {
+                    toClean = evictUntilFitsLocked(record.tierSize);
+                }
+                if (!idle && record.tierSize > 0 && retainedBytes + record.tierSize <= maxRetainedBytes) {
                     pooledByTier.computeIfAbsent(record.tierSize, ignored -> new ArrayDeque<>()).offerFirst(root);
                     retainedBytes += record.tierSize;
                     record.state = BufferState.IN_POOL;
@@ -336,30 +365,40 @@ public final class DirectBufferPool {
             }
         }
 
+        private boolean isIdle() {
+            lock.lock();
+            try {
+                return idle;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void setIdle(boolean value) {
+            List<ByteBuffer> toClean = null;
+            lock.lock();
+            try {
+                idle = value;
+                if (value) {
+                    toClean = new ArrayList<>();
+                    drainRetainedLocked(toClean);
+                }
+            } finally {
+                lock.unlock();
+            }
+
+            if (toClean != null) {
+                for (ByteBuffer buffer : toClean) {
+                    cleanDirectBuffer(buffer);
+                }
+            }
+        }
+
         private void clearRetained() {
             List<ByteBuffer> toClean = new ArrayList<>();
             lock.lock();
             try {
-                for (Iterator<Map.Entry<ByteBuffer, BufferRecord>> iterator = records.entrySet().iterator(); iterator.hasNext(); ) {
-                    Map.Entry<ByteBuffer, BufferRecord> entry = iterator.next();
-                    BufferRecord record = entry.getValue();
-                    if (record.state == BufferState.IN_POOL) {
-                        record.state = BufferState.DROPPED;
-                        toClean.add(entry.getKey());
-                        iterator.remove();
-                    }
-                }
-
-                for (Iterator<Map.Entry<Buffer, BufferHandle>> iterator = handles.entrySet().iterator(); iterator.hasNext(); ) {
-                    Map.Entry<Buffer, BufferHandle> entry = iterator.next();
-                    BufferRecord record = records.get(entry.getValue().root);
-                    if (record == null || record.state != BufferState.IN_USE) {
-                        iterator.remove();
-                    }
-                }
-
-                pooledByTier.clear();
-                retainedBytes = 0;
+                drainRetainedLocked(toClean);
             } finally {
                 lock.unlock();
             }
@@ -367,6 +406,29 @@ public final class DirectBufferPool {
             for (ByteBuffer buffer : toClean) {
                 cleanDirectBuffer(buffer);
             }
+        }
+
+        private void drainRetainedLocked(List<ByteBuffer> toClean) {
+            for (Iterator<Map.Entry<ByteBuffer, BufferRecord>> iterator = records.entrySet().iterator(); iterator.hasNext(); ) {
+                Map.Entry<ByteBuffer, BufferRecord> entry = iterator.next();
+                BufferRecord record = entry.getValue();
+                if (record.state == BufferState.IN_POOL) {
+                    record.state = BufferState.DROPPED;
+                    toClean.add(entry.getKey());
+                    iterator.remove();
+                }
+            }
+
+            for (Iterator<Map.Entry<Buffer, BufferHandle>> iterator = handles.entrySet().iterator(); iterator.hasNext(); ) {
+                Map.Entry<Buffer, BufferHandle> entry = iterator.next();
+                BufferRecord record = records.get(entry.getValue().root);
+                if (record == null || record.state != BufferState.IN_USE) {
+                    iterator.remove();
+                }
+            }
+
+            pooledByTier.clear();
+            retainedBytes = 0;
         }
 
         private int tierSizeFor(int requestedBytes) {

@@ -35,7 +35,7 @@ public class MixinDebugScreenEntries {
         Map<DebugScreenProfile, Map<Identifier, DebugScreenEntryStatus>> profiles = new HashMap<>(PROFILES);
         profiles.replaceAll((profile, statusMap) -> {
             Map<Identifier, DebugScreenEntryStatus> updated = new HashMap<>(statusMap);
-            updated.put(DebugEntryMMDecoderMetrics.ENTRY_ID, DebugScreenEntryStatus.IN_OVERLAY);
+            updated.put(DebugEntryMMDecoderMetrics.ENTRY_ID, DebugScreenEntryStatus.NEVER);
             return Map.copyOf(updated);
         });
         PROFILES = Map.copyOf(profiles);

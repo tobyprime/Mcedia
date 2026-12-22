@@ -12,7 +12,9 @@ def runtimePlatforms = (configuredPlatform ?: supportedPlatforms.join(','))
     .split(',')
     .collect { it.trim() }
     .findAll { !it.isEmpty() }
-if (runtimePlatforms.isEmpty() || runtimePlatforms.any { !supportedPlatforms.contains(it) }) {
+if (configuredPlatform == 'none') {
+    runtimePlatforms = []
+} else if (runtimePlatforms.isEmpty() || runtimePlatforms.any { !supportedPlatforms.contains(it) }) {
     throw new GradleException("Invalid runtimeNativePlatform: ${runtimePlatforms}")
 }
 
@@ -21,10 +23,8 @@ configurations {
 }
 
 dependencies {
-    compileOnly "org.bytedeco:javacv:${rootProject.property('javacv_version')}"
-    compileOnly "org.bytedeco:ffmpeg:${rootProject.property('ffmpeg_version')}"
-    compileOnly "org.bytedeco:javacpp:${rootProject.property('javacpp_version')}:windows-x86_64"
-    runtimeDependencies "org.bytedeco:javacv:${rootProject.property('javacv_version')}"
+    runtimeDependencies("org.bytedeco:javacv:${rootProject.property('javacv_version')}") { transitive = false }
+    runtimeDependencies "org.bytedeco:javacpp:${rootProject.property('javacpp_version')}"
     runtimeDependencies "org.bytedeco:ffmpeg:${rootProject.property('ffmpeg_version')}"
     runtimePlatforms.each { platform ->
         runtimeDependencies "org.bytedeco:javacpp:${rootProject.property('javacpp_version')}:${platform}"
@@ -61,8 +61,7 @@ tasks.named('jar') {
     from {
         configurations.runtimeDependencies.collect { zipTree(it) }
     }
-    from('src/main/resources')
-    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
+    exclude 'module-info.class', 'META-INF/versions/*/module-info.class', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
     doLast {
         if (configuredPlatform == 'windows-x86_64') {
             def names = zipTree(archiveFile.get().asFile).files*.path.collect { it.replace('\\', '/') }
@@ -79,7 +78,8 @@ tasks.named('jar') {
 tasks.register('nativeArchive', Zip) {
     group = 'distribution'
     description = "Packages native libraries for ${runtimePlatforms.join(', ')}."
-    archiveFileName = "mcedia-native-${runtimePlatforms[0]}-${rootProject.version}.zip"
+    onlyIf { !runtimePlatforms.isEmpty() }
+    archiveFileName = "mcedia-native-${runtimePlatforms ? runtimePlatforms.first() : 'none'}-${rootProject.version}.zip"
     destinationDirectory = layout.buildDirectory.dir('native-archives')
     dependsOn('jar')
     from(zipTree(tasks.named('jar').get().archiveFile)) {

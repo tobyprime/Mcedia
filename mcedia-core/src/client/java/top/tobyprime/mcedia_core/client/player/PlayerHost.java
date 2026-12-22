@@ -34,6 +34,7 @@ public class PlayerHost {
     private final AtomicBoolean destroyRequested = new AtomicBoolean(false);
     private final AtomicBoolean destroyed = new AtomicBoolean(false);
 
+    private volatile int peripheralCount;
     private volatile boolean runtimeVideoEnabled = true;
     private volatile boolean runtimeAudioEnabled = true;
     private @Nullable MediaTextureImpl texture = null;
@@ -49,14 +50,32 @@ public class PlayerHost {
     }
 
     public boolean hasPeripherals() {
+        return peripheralCount > 0;
+    }
+
+    /** O(1)、无锁读取；由持有 peripherals 锁的写路径维护。 */
+    public int peripheralCount() {
+        return peripheralCount;
+    }
+
+    /** 不复制集合的成员判断。 */
+    public boolean containsPeripheral(MediaPlayerPeripheral peripheral) {
+        if (peripheralCount == 0) {
+            return false;
+        }
         synchronized (peripherals) {
-            return !peripherals.isEmpty();
+            return peripherals.contains(peripheral);
         }
     }
 
-    public int peripheralCount() {
-        synchronized (peripherals) {
-            return peripherals.size();
+    private void updatePeripheralCountLocked() {
+        peripheralCount = peripherals.size();
+    }
+
+    /** 返回已创建的纹理（不会创建新纹理）。 */
+    @Nullable MediaTextureImpl peekTexture() {
+        synchronized (lifecycleLock) {
+            return texture;
         }
     }
 
@@ -173,6 +192,7 @@ public class PlayerHost {
                 return;
             }
             if (peripherals.add(peripheral)) {
+                updatePeripheralCountLocked();
                 peripheral.setPlayerHost(this);
                 syncRuntimeDecoderState();
             }
@@ -184,6 +204,7 @@ public class PlayerHost {
             if (!peripherals.remove(peripheral)) {
                 return false;
             }
+            updatePeripheralCountLocked();
             peripheral.setPlayerHost(null);
             McediaRenderer.get().unregisterPeripheral(peripheral);
             syncRuntimeDecoderState();
@@ -203,6 +224,9 @@ public class PlayerHost {
     }
 
     public void cleanupPeripherals() {
+        if (peripheralCount == 0) {
+            return;
+        }
         synchronized (peripherals) {
             var iterator = peripherals.iterator();
             while (iterator.hasNext()) {
@@ -211,6 +235,7 @@ public class PlayerHost {
                     continue;
                 }
                 iterator.remove();
+                updatePeripheralCountLocked();
                 peripheral.setPlayerHost(null);
                 McediaRenderer.get().unregisterPeripheral(peripheral);
                 syncRuntimeDecoderState();
@@ -228,7 +253,12 @@ public class PlayerHost {
     public void clearPeripherals() {
         synchronized (peripherals) {
             for (var peripheral : peripherals) {
-                peripheral.setPlayerHost(null);
+                // 单个外设失败不能阻断其余外设的解绑与关闭
+                try {
+                    peripheral.setPlayerHost(null);
+                } catch (RuntimeException e) {
+                    LOGGER.warn("Failed to detach peripheral", e);
+                }
                 McediaRenderer.get().unregisterPeripheral(peripheral);
                 if (peripheral instanceof AutoCloseable closeable) {
                     try {
@@ -239,6 +269,7 @@ public class PlayerHost {
                 }
             }
             peripherals.clear();
+            updatePeripheralCountLocked();
             syncRuntimeDecoderState();
         }
     }
@@ -255,7 +286,14 @@ public class PlayerHost {
         return destroyed.get();
     }
 
+    /**
+     * 立即销毁（幂等）。各步骤相互独立，任一步失败只记日志，不影响后续步骤。
+     * <p>
+     * player.close() 会把解码器关闭投递到 IO 线程异步执行，因此先解绑纹理，确保晚到的视频帧
+     * 不会再写入已关闭的纹理；纹理本身在当前（渲染）线程关闭。
+     */
     void destroyNow() {
+        destroyRequested.set(true);
         if (!destroyed.compareAndSet(false, true)) {
             return;
         }
@@ -266,10 +304,29 @@ public class PlayerHost {
             texture = null;
         }
 
-        clearPeripherals();
-        player.close();
+        try {
+            clearPeripherals();
+        } catch (RuntimeException e) {
+            LOGGER.warn("Failed to clear peripherals while destroying host", e);
+        }
         if (textureToClose != null) {
-            textureToClose.close();
+            try {
+                player.bindTexture(null);
+            } catch (RuntimeException e) {
+                LOGGER.warn("Failed to unbind texture while destroying host", e);
+            }
+        }
+        try {
+            player.close();
+        } catch (RuntimeException e) {
+            LOGGER.warn("Failed to close player while destroying host", e);
+        }
+        if (textureToClose != null) {
+            try {
+                textureToClose.close();
+            } catch (RuntimeException e) {
+                LOGGER.warn("Failed to close texture while destroying host", e);
+            }
         }
     }
 

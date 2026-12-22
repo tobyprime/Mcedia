@@ -17,7 +17,7 @@ public final class HudScreenPeripheral implements MediaPlayerPeripheral, AutoClo
     private int height = 180;
     private ScreenFillMode fillMode = ScreenFillMode.KEEP_ASPECT_COVER;
     private @Nullable Identifier backgroundTextureId = Identifier.fromNamespaceAndPath("mcedia", "textures/gui/idle_screen.png");
-    private @Nullable PlayerHost host;
+    private volatile @Nullable PlayerHost host;
     private boolean progressBarVisible = true;
     private @Nullable String statusText;
     private boolean closed;
@@ -48,10 +48,21 @@ public final class HudScreenPeripheral implements MediaPlayerPeripheral, AutoClo
         this.backgroundTextureId = backgroundTextureId;
     }
 
+    /**
+     * 渲染线程读取：活跃 host 照常按需创建/绑定纹理；host 已请求销毁（外设要到下一 tick 才解绑）
+     * 或在检查后才进入销毁时返回 {@code null}，按无纹理渲染而不是抛异常。
+     */
     public @Nullable MediaTextureImpl getTexture() {
-        if (host == null) return null;
-        var texture = host.getTexture();
-        return texture instanceof MediaTextureImpl impl ? impl : null;
+        var current = host;
+        if (current == null || current.isDestroyRequested() || current.isDestroyed()) {
+            return null;
+        }
+        try {
+            var texture = current.getTexture();
+            return texture instanceof MediaTextureImpl impl ? impl : null;
+        } catch (IllegalStateException e) {
+            return null;
+        }
     }
 
     public boolean isProgressBarVisible() { return progressBarVisible; }
@@ -65,15 +76,18 @@ public final class HudScreenPeripheral implements MediaPlayerPeripheral, AutoClo
     }
 
     public @Nullable MediaPlay getMediaPlay() {
-        return host == null ? null : host.getPlayer().getMedia();
+        var current = host;
+        return current == null ? null : current.getPlayer().getMedia();
     }
 
     public PlaybackState getPlaybackState() {
-        return host == null ? PlaybackState.IDLE : host.getPlaybackState();
+        var current = host;
+        return current == null ? PlaybackState.IDLE : current.getPlaybackState();
     }
 
     public @Nullable String getErrorMessage() {
-        return host == null ? null : host.getErrorMessage();
+        var current = host;
+        return current == null ? null : current.getErrorMessage();
     }
 
     @Override

@@ -1,5 +1,6 @@
 package top.tobyprime.mcedia_platforms.danmaku.bilibili;
 
+import top.tobyprime.mcedia_platforms.http.PlatformHttp;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,7 +30,8 @@ public final class BilibiliDanmakuProvider implements DanmakuProvider {
     public static final String KEY_PAGE = "bilibili.page";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(BilibiliDanmakuProvider.class);
-    private static final HttpClient HTTP = HttpClient.newBuilder().build();
+    // 保持原 HttpClient 默认行为（不跟随重定向），非 200 响应直接视为无弹幕
+    private static final HttpClient HTTP = PlatformHttp.noRedirects();
     private static final Pattern ITEM_PATTERN = Pattern.compile("<d p=\"([^\"]*)\">([^<]*)</d>");
 
     @Override
@@ -47,7 +49,7 @@ public final class BilibiliDanmakuProvider implements DanmakuProvider {
             return CompletableFuture.completedFuture(DanmakuDocument.EMPTY);
         }
 
-        var request = HttpRequest.newBuilder()
+        var request = PlatformHttp.request()
                 .uri(URI.create("https://api.bilibili.com/x/v1/dm/list.so?oid=" + cid))
                 .header("User-Agent", "Mozilla/5.0")
                 .header("Accept-Encoding", "deflate")

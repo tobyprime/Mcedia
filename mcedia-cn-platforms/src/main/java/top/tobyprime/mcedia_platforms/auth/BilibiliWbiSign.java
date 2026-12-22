@@ -1,5 +1,6 @@
 package top.tobyprime.mcedia_platforms.auth;
 
+import top.tobyprime.mcedia_platforms.http.PlatformHttp;
 import com.google.gson.JsonParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,6 +27,8 @@ public final class BilibiliWbiSign {
 
     private static volatile String cachedMixinKey;
     private static volatile long cachedDay;
+    /** 仅用于合并并发刷新，不是类锁；缓存命中时完全不加锁。 */
+    private static final Object REFRESH_LOCK = new Object();
 
     private BilibiliWbiSign() {
     }
@@ -61,26 +64,44 @@ public final class BilibiliWbiSign {
 
     private static String getMixinKey() throws Exception {
         var today = System.currentTimeMillis() / 86400_000;
-        if (cachedDay == today && cachedMixinKey != null) {
-            return cachedMixinKey;
+        var cached = cachedMixinKey;
+        if (cachedDay == today && cached != null) {
+            return cached;
         }
+        synchronized (REFRESH_LOCK) {
+            cached = cachedMixinKey;
+            if (cachedDay == today && cached != null) {
+                return cached;
+            }
+            return refreshMixinKey(today);
+        }
+    }
 
-        var client = HttpClient.newHttpClient();
-        var request = HttpRequest.newBuilder()
+    private static String refreshMixinKey(long today) throws Exception {
+        var client = PlatformHttp.noRedirects();
+        var request = PlatformHttp.request()
                 .uri(URI.create("https://api.bilibili.com/x/web-interface/nav"))
                 .header("User-Agent", "Mozilla/5.0")
                 .build();
         var response = client.send(request, HttpResponse.BodyHandlers.ofString());
-        var json = JsonParser.parseString(response.body()).getAsJsonObject();
-        var data = json.getAsJsonObject("data");
-        var wbiImg = data.getAsJsonObject("wbi_img");
+        if (response.statusCode() != 200) {
+            throw new IllegalStateException("获取 Wbi 密钥失败, HTTP " + response.statusCode());
+        }
+        var root = JsonParser.parseString(response.body());
+        var data = root.isJsonObject() ? root.getAsJsonObject().getAsJsonObject("data") : null;
+        var wbiImg = data == null ? null : data.getAsJsonObject("wbi_img");
+        if (wbiImg == null || !wbiImg.has("img_url") || !wbiImg.has("sub_url")) {
+            throw new IllegalStateException("获取 Wbi 密钥失败：响应缺少 wbi_img（可能触发风控）");
+        }
         var imgKey = extractFileName(wbiImg.get("img_url").getAsString());
         var subKey = extractFileName(wbiImg.get("sub_url").getAsString());
 
-        cachedMixinKey = getMixinKeyFromKeys(imgKey + subKey);
+        var mixinKey = getMixinKeyFromKeys(imgKey + subKey);
+        // 先写 key 再写日期：无锁读方看到新日期时一定已能读到新 key
+        cachedMixinKey = mixinKey;
         cachedDay = today;
         LOGGER.info("Wbi keys refreshed for today");
-        return cachedMixinKey;
+        return mixinKey;
     }
 
     private static String extractFileName(String url) {

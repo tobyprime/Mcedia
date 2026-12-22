@@ -23,11 +23,20 @@ import java.util.Set;
  * Uses Tesselator + RenderType.draw() for self-contained quad rendering.
  */
 public final class McediaRenderer {
+    // 必须先于 INSTANCE 初始化：构造实例时实例字段会引用这两个空数组
+    private static final ScreenPeripheral[] NO_SCREENS = new ScreenPeripheral[0];
+    private static final HudScreenPeripheral[] NO_HUD_SCREENS = new HudScreenPeripheral[0];
     private static final McediaRenderer INSTANCE = new McediaRenderer();
 
     private final Object lock = new Object();
     private final Set<ScreenPeripheral> screens = new LinkedHashSet<>();
+    private final Set<HudScreenPeripheral> hudScreens = new LinkedHashSet<>();
     private final Set<MediaPlayerPeripheral> peripherals = new LinkedHashSet<>();
+    // 写时复制快照：只在 lock 内（注册/注销/清理，低频）重建；渲染与 tick 路径无锁读取。
+    // 无 screen 时为共享空数组，渲染路径零分配、零加锁。
+    private volatile ScreenPeripheral[] screenSnapshot = NO_SCREENS;
+    private volatile HudScreenPeripheral[] hudScreenSnapshot = NO_HUD_SCREENS;
+    private volatile int peripheralCount;
     private volatile @Nullable Frustum currentFrustum;
 
     private McediaRenderer() {
@@ -39,24 +48,50 @@ public final class McediaRenderer {
 
     public void registerPeripheral(PlayerHost host, MediaPlayerPeripheral peripheral) {
         host.addPeripheral(peripheral);
-        if (!host.getPeripherals().contains(peripheral)) {
+        if (!host.containsPeripheral(peripheral)) {
             return;
         }
         synchronized (lock) {
-            peripherals.add(peripheral);
-            if (peripheral instanceof ScreenPeripheral screen) {
-                screens.add(screen);
-            }
+            addLocked(peripheral);
+        }
+        // host 可能在上面两步之间并发移除/销毁该外设（其 unregister 早于这里的 add），复查以免残留陈旧外设
+        if (!host.containsPeripheral(peripheral)) {
+            unregisterPeripheral(peripheral);
         }
     }
 
     public void unregisterPeripheral(MediaPlayerPeripheral peripheral) {
         synchronized (lock) {
-            peripherals.remove(peripheral);
+            boolean changed = peripherals.remove(peripheral);
             if (peripheral instanceof ScreenPeripheral screen) {
-                screens.remove(screen);
+                changed |= screens.remove(screen);
+            }
+            if (peripheral instanceof HudScreenPeripheral hudScreen) {
+                changed |= hudScreens.remove(hudScreen);
+            }
+            if (changed) {
+                refreshSnapshotsLocked();
             }
         }
+    }
+
+    private void addLocked(MediaPlayerPeripheral peripheral) {
+        boolean changed = peripherals.add(peripheral);
+        if (peripheral instanceof ScreenPeripheral screen) {
+            changed |= screens.add(screen);
+        }
+        if (peripheral instanceof HudScreenPeripheral hudScreen) {
+            changed |= hudScreens.add(hudScreen);
+        }
+        if (changed) {
+            refreshSnapshotsLocked();
+        }
+    }
+
+    private void refreshSnapshotsLocked() {
+        peripheralCount = peripherals.size();
+        screenSnapshot = screens.isEmpty() ? NO_SCREENS : screens.toArray(NO_SCREENS);
+        hudScreenSnapshot = hudScreens.isEmpty() ? NO_HUD_SCREENS : hudScreens.toArray(NO_HUD_SCREENS);
     }
 
     public Set<MediaPlayerPeripheral> getPeripherals() {
@@ -70,18 +105,38 @@ public final class McediaRenderer {
     }
 
     public boolean hasActivePeripheral(PlayerHost host, top.tobyprime.mcedia_core.client.player.PeripheralType type) {
-        for (var peripheral : host.getPeripherals()) {
-            if (peripheral.getPeripheralType() == type && peripheral.isActive()) {
-                return true;
-            }
+        if (!host.hasPeripherals()) {
+            return false;
         }
-        return false;
+        return host.hasActivePeripheral(type);
+    }
+
+    /** 无锁读取。 */
+    public int peripheralCount() {
+        return peripheralCount;
+    }
+
+    /** 无锁读取。 */
+    public int screenCount() {
+        return screenSnapshot.length;
+    }
+
+    /** 无锁读取。 */
+    public int hudScreenCount() {
+        return hudScreenSnapshot.length;
     }
 
     public void cleanup() {
+        if (peripheralCount == 0) {
+            return;
+        }
         synchronized (lock) {
-            peripherals.removeIf(peripheral -> !peripheral.isAlive());
-            screens.removeIf(screen -> !screen.isAlive());
+            boolean changed = peripherals.removeIf(peripheral -> !peripheral.isAlive());
+            changed |= screens.removeIf(screen -> !screen.isAlive());
+            changed |= hudScreens.removeIf(hudScreen -> !hudScreen.isAlive());
+            if (changed) {
+                refreshSnapshotsLocked();
+            }
         }
     }
 
@@ -94,16 +149,15 @@ public final class McediaRenderer {
     }
 
     public void submitScreens(MultiBufferSource.BufferSource bufferSource, Camera camera) {
+        var snapshot = screenSnapshot;
+        if (snapshot.length == 0) {
+            return;
+        }
         var level = Minecraft.getInstance().level;
         if (level == null) return;
 
         var frustum = currentFrustum;
         var cameraPos = camera.getPosition();
-
-        Set<ScreenPeripheral> snapshot;
-        synchronized (lock) {
-            snapshot = new LinkedHashSet<>(screens);
-        }
 
         for (var screen : snapshot) {
             if (!screen.isAlive()) continue;
@@ -117,13 +171,12 @@ public final class McediaRenderer {
     }
 
     public void submitHudScreens(GuiGraphics guiGraphics) {
-        Set<MediaPlayerPeripheral> activePeripherals;
-        synchronized (lock) {
-            activePeripherals = new LinkedHashSet<>(peripherals);
+        var hudScreens = hudScreenSnapshot;
+        if (hudScreens.length == 0) {
+            return;
         }
-
-        for (var peripheral : activePeripherals) {
-            if (peripheral instanceof HudScreenPeripheral hudScreen && hudScreen.isAlive()) {
+        for (var hudScreen : hudScreens) {
+            if (hudScreen.isAlive()) {
                 HudScreenRenderer.render(hudScreen, guiGraphics);
             }
         }

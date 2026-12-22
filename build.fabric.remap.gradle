@@ -209,7 +209,6 @@ dependencies {
         case 'mcedia-cn-platforms':
             modImplementation "top.tobyprime:mcedia-core-runtime:${rootProject.version}"
             implementation "com.google.code.gson:gson:${rootProject.property('gson_version')}"
-            include "com.google.code.gson:gson:${rootProject.property('gson_version')}"
             implementation "org.jetbrains:annotations:${rootProject.property('annotations_version')}"
             implementation "org.slf4j:slf4j-api:${rootProject.property('sl4j_version')}"
             break
